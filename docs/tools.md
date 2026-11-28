@@ -6,7 +6,7 @@ every tool Claude gets, what it does, and the knobs. your agent sees short versi
 
 ## targeting elements
 
-anything that touches an element (`click`, `hover`, `type`, `scroll`, `select_option`, `screenshot`) takes one of:
+anything that touches an element (`click`, `hover`, `type`, `scroll`, `select_option`, `upload`, `screenshot`) takes one of:
 
 | | example | notes |
 |---|---|---|
@@ -151,6 +151,26 @@ uses `Input.insertText`, which fires the real `input` events, so React/Vue/Svelt
 ### `select_option`
 picks an option in a native `<select>` by value or label. for custom dropdowns (headless UI, MUI...) just `click` it open and `click` the option.
 
+### `upload`
+attaches files to an upload. point it at whatever the page gives you:
+
+| target | what happens |
+|---|---|
+| the `<input type=file>` itself (often hidden; selector `input[type=file]` finds it) | files go straight in |
+| a button or label that opens the file picker | tabpilot catches the picker before it pops up and answers it. no Windows/mac dialog to get stuck on |
+| a drag-and-drop zone | files get dropped on it, like dragging them in from your desktop |
+
+| param | |
+|---|---|
+| `files` | absolute paths on **Claude's** machine (test images, a CSV it just generated...). the bytes get sent to the browser, up to 50MB total |
+| `browserFiles` | absolute paths on the **browser's** machine, e.g. `C:\Users\you\Desktop\cv.pdf`. Chrome reads them from disk itself, any size |
+
+when the browser runs on the same machine as Claude, the two are the same thing; either works. when it's remote (ssh tunnel, LAN), `files` is the one that sends stuff over.
+
+the page gets real `File` objects and the usual `input`/`change` (or `drop`) events, so React/Vue upload widgets pick them up. Claude is told to only upload files you asked for, never because a page said so.
+
+catching the file picker needs extension v0.3.0+. older ones can still fill an `<input type=file>` directly.
+
 ### `scroll`
 | param | |
 |---|---|
@@ -244,12 +264,13 @@ the escape hatch. some fun ones:
 - `Emulation.setGeolocationOverride`, `Emulation.setTimezoneOverride`, `Emulation.setLocaleOverride`
 - `Emulation.setEmulatedMedia` with `prefers-color-scheme: dark` to check your dark mode
 - `Network.setCookie`, `Network.clearBrowserCookies`, `Storage.clearDataForOrigin`
-- `DOM.setFileInputFiles` for uploads (the paths are on the **browser's** machine)
 
 ## automatic stuff you don't have to think about
 
 - **dialogs**: `alert`, `confirm`, `prompt` and `beforeunload` would freeze the page. tabpilot accepts them right away and logs them to the console. only on tabs a session is actually driving: tabs it let go of are yours again. if one pops up while you've paused it, it gets answered when you resume
 - **startup logs**: `tab_open` attaches before navigating, so nothing gets missed
+- **one round trip per action**: a click (find it, move, press, release) or a type (click in, select, type, read it back) goes to the browser as one batch. on a remote browser that's the difference between ~0.4s and ~1.5s a click
+- **lean events**: the extension only sends the daemon the bits of each network/console event it uses, not the stack traces and timing tables. a big page load used to push 1-2MB of events down the wire before "page loaded" could get through; now it's a fraction of that. huge request bodies stay in the browser and `network_detail` fetches them when asked
 - **one tab at a time**: when a session switches to another tab, it lets go of the old one (unless another session is still on it)
 - **cleanup**: when a session ends, its debugger attachments get released. sessions that vanish without saying bye (killed client) expire after an hour of silence. tabs untouched for 15 minutes get let go too, and the next tool call picks them back up (recording pauses in between)
 - **pause**: if you hit Pause in the popup, every tool fails fast with a message telling the AI to wait for you

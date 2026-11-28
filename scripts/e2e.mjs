@@ -5,7 +5,7 @@
 //   CHROME=/path/to/chrome npm run e2e
 //
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, existsSync, readdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir, homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -98,7 +98,21 @@ const PAGE = `<!doctype html><html><head><title>Flight Deck Test</title></head><
 </script>
 </body></html>`;
 
+const UPLOAD_PAGE = `<!doctype html><html><head><title>Upload Test</title></head><body>
+<input type="file" id="f" multiple> <div id="fo"></div>
+<input type="file" id="single">
+<input type="file" id="hiddenf" style="display:none"> <button id="pick" onclick="document.getElementById('hiddenf').click()">Choose file</button> <div id="ho"></div>
+<div id="drop" style="width:200px;height:80px;border:1px dashed">Drop here</div> <div id="do"></div>
+<script>
+  const show = (files, out) => Promise.all([...files].map(async (x) => x.name + ':' + x.size + ':' + (x.size < 100 ? await x.text() : (await x.arrayBuffer()).byteLength))).then((l) => (document.getElementById(out).textContent = l.join(',')));
+  f.onchange = () => show(f.files, 'fo');
+  hiddenf.onchange = () => show(hiddenf.files, 'ho');
+  drop.ondragover = (e) => e.preventDefault();
+  drop.ondrop = (e) => { e.preventDefault(); show(e.dataTransfer.files, 'do'); };
+</script></body></html>`;
+
 const pageServer = createServer((req, res) => {
+  if (req.url === "/upload") return res.writeHead(200, { "content-type": "text/html" }).end(UPLOAD_PAGE);
   if (req.url === "/api/data") return res.writeHead(200, { "content-type": "application/json" }).end('{"ok":true,"altitude":35000}');
   if (req.url === "/api/missing") return res.writeHead(404, { "content-type": "text/plain" }).end("nope");
   if (req.url === "/api/echo") {
@@ -312,6 +326,48 @@ try {
   r = await call(a, "cdp", { method: "Performance.enable" });
   r = await call(a, "cdp", { method: "Performance.getMetrics" });
   check("raw cdp passthrough", textOf(r).includes("JSHeapUsedSize"), textOf(r).slice(0, 200));
+
+  // a POST body too big to ride along with the network event gets fetched on demand
+  await call(a, "evaluate", { expression: `fetch('/api/echo', {method: 'POST', body: 'x'.repeat(100000) + 'END'}).then((r) => r.status)` });
+  const bigSeq = Number(textOf(await call(a, "network")).match(/#(\d+) POST 200[^\n]*\/api\/echo/g)?.pop()?.match(/#(\d+)/)?.[1]);
+  r = await call(a, "network_detail", { seq: bigSeq, maxBody: 200000 });
+  check("network_detail fetches a big request body on demand", textOf(r).includes("xxxxEND"), textOf(r).slice(0, 300));
+
+  // uploads: an input, a button that opens the picker, a drop zone; files from here and from the browser's disk
+  const upDir = join(home, "up");
+  mkdirSync(upDir);
+  writeFileSync(join(upDir, "a.txt"), "hello tower");
+  writeFileSync(join(upDir, "big.bin"), Buffer.alloc(1_000_000, 7));
+  const A_TXT = join(upDir, "a.txt");
+  const BIG = join(upDir, "big.bin");
+  await call(a, "navigate", { url: PAGE_URL + "upload" });
+  r = await call(a, "upload", { selector: "#f", files: [A_TXT, BIG] });
+  let up = await until(async () => textOf(await call(a, "evaluate", { expression: "fo.textContent" })) || undefined);
+  check("upload: files from here into an <input type=file> (multi-chunk)", up === "a.txt:11:hello tower,big.bin:1000000:1000000", `${textOf(r)} / ${up}`);
+  r = await call(a, "upload", { text: "Choose file", files: [A_TXT] });
+  up = await until(async () => textOf(await call(a, "evaluate", { expression: "ho.textContent" })) || undefined);
+  check("upload: through the file picker a button opens", textOf(r).includes("file picker") && up === "a.txt:11:hello tower", `${textOf(r)} / ${up}`);
+  r = await call(a, "upload", { text: "Choose file", files: [A_TXT, A_TXT] });
+  check("upload: two files into a single-file picker is refused", r.isError && /one file/.test(textOf(r)), textOf(r));
+  await call(a, "evaluate", { expression: "ho.textContent = ''" });
+  r = await call(a, "upload", { text: "Choose file", files: [BIG] });
+  up = await until(async () => textOf(await call(a, "evaluate", { expression: "ho.textContent" })) || undefined);
+  check("upload: and the picker isn't left stuck for the next try", up === "big.bin:1000000:1000000", `${textOf(r)} / ${up}`);
+  r = await call(a, "upload", { selector: "#drop", files: [A_TXT] });
+  up = await until(async () => textOf(await call(a, "evaluate", { expression: "document.getElementById('do').textContent" })) || undefined);
+  check("upload: drop onto a drop zone", textOf(r).includes("dropping") && up === "a.txt:11:hello tower", `${textOf(r)} / ${up}`);
+  await call(a, "navigate", { action: "reload" });
+  r = await call(a, "upload", { selector: "#f", browserFiles: [A_TXT] });
+  up = await until(async () => textOf(await call(a, "evaluate", { expression: "fo.textContent" })) || undefined);
+  check("upload: browserFiles straight into an input", up === "a.txt:11:hello tower", `${textOf(r)} / ${up}`);
+  r = await call(a, "upload", { text: "Choose file", browserFiles: [A_TXT] });
+  up = await until(async () => textOf(await call(a, "evaluate", { expression: "ho.textContent" })) || undefined);
+  check("upload: browserFiles through the file picker", up === "a.txt:11:hello tower", `${textOf(r)} / ${up}`);
+  r = await call(a, "upload", { selector: "#single", files: [A_TXT, A_TXT] });
+  check("upload: two files into a single-file input is refused", r.isError && /one file/.test(textOf(r)), textOf(r));
+  r = await call(a, "upload", { selector: "#f", files: ["/nope/missing.txt"] });
+  check("upload: missing file is a clear error", r.isError && /no such file/.test(textOf(r)), textOf(r));
+  await call(a, "navigate", { url: PAGE_URL });
 
   // 6. a second session gets its own tab, and sees the first one's in tabs_list
   r = await call(b, "snapshot");

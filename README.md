@@ -82,7 +82,7 @@ Claude picks up the tools on its own. the daemon starts itself the first time a 
 | **tabs** | `tabs_list` `tab_open` `tab_select` `tab_close` |
 | **getting around** | `navigate` (url, back, forward, reload, hard-reload) |
 | **eyes** | `snapshot` (page structure + refs, cheap) and `screenshot` (viewport, full page, or one element) |
-| **hands** | `click` `hover` `type` `press` `select_option` `scroll` `wait_for` |
+| **hands** | `click` `hover` `type` `press` `select_option` `upload` `scroll` `wait_for` |
 | **black box** | `console` `network` `network_detail` |
 | **power tools** | `evaluate` (run JS in the page), `viewport` (responsive testing), `cdp` (raw DevTools Protocol) |
 | **cockpit** | `status` |

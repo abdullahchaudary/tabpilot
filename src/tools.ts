@@ -1,11 +1,11 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { homeDir } from "./config.js";
 import type { NetworkEntry } from "./bridge.js";
-import type { Pilot, Session, Target } from "./pilot.js";
+import { keySteps, Pilot, type BatchStep, type Session, type Target } from "./pilot.js";
 import { VERSION } from "./version.js";
 
 const INSTRUCTIONS = `tabpilot gives you a real, visible browser (the user's own Chrome/Edge/Brave) through an extension.
@@ -39,6 +39,16 @@ const targetShape = {
   selector: z.string().optional().describe("CSS selector, if you know the markup."),
   text: z.string().optional().describe("Visible text of a button/link/label, e.g. 'Sign in'."),
 };
+
+const MIME: Record<string, string> = {
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
+  ".pdf": "application/pdf", ".txt": "text/plain", ".csv": "text/csv", ".json": "application/json", ".html": "text/html", ".xml": "application/xml",
+  ".zip": "application/zip", ".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg", ".wav": "audio/wav",
+  ".doc": "application/msword", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xls": "application/vnd.ms-excel", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".ppt": "application/vnd.ms-powerpoint", ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+};
+const mimeFor = (path: string) => MIME[extname(path).toLowerCase()] ?? "application/octet-stream";
 
 function fmtTime(ts: number) {
   return new Date(ts).toISOString().slice(11, 23);
@@ -271,11 +281,18 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
       save: z.union([z.boolean(), z.string()]).optional().describe("true = save to ~/.tabpilot/screenshots/, or an absolute file path. Handy for bug reports and before/after comparisons."),
     },
     async ({ fullPage, ref, selector, text: byText, format, maxWidth = 1568, save }) => {
-      await pilot.ensureVisible(s);
-      const view = await pilot.evaluate<{ x: number; y: number; w: number; h: number; dpr: number }>(
-        s,
-        "({x: scrollX, y: scrollY, w: innerWidth, h: innerHeight, dpr: devicePixelRatio})",
-      );
+      // One trip for the viewport, plus the element's box or the page size. The slow path (hidden tab,
+      // brand new tab with no size yet) only runs when the first answer says we need it.
+      const VIEW = "({x: scrollX, y: scrollY, w: innerWidth, h: innerHeight, dpr: devicePixelRatio, vis: document.visibilityState})";
+      const hasTarget = !!(ref || selector || byText);
+      const extra: BatchStep[] = hasTarget ? [pilot.locateStep(s, { ref, selector, text: byText })] : fullPage ? [{ method: "Page.getLayoutMetrics" }] : [];
+      let res = await pilot.batch(s, [Pilot.js(VIEW), ...extra]);
+      let view = res[0].result.value as { x: number; y: number; w: number; h: number; dpr: number; vis: string };
+      if (view.vis !== "visible" || !(view.w > 0 && view.h > 0)) {
+        await pilot.ensureVisible(s);
+        res = await pilot.batch(s, [Pilot.js(VIEW), ...extra]);
+        view = res[0].result.value;
+      }
       if (!(view.w > 0 && view.h > 0)) {
         // innerWidth can lag behind on a brand new tab; ask Chrome directly.
         const m = await pilot.cdp(s, "Page.getLayoutMetrics");
@@ -288,12 +305,12 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
       }
       let clip: { x: number; y: number; width: number; height: number };
       let what = "viewport";
-      if (ref || selector || byText) {
-        const box = await pilot.locate(s, { ref, selector, text: byText });
+      if (hasTarget) {
+        const box = res[1].result.value;
         clip = { x: box.pageX, y: box.pageY, width: Math.max(1, box.width), height: Math.max(1, box.height) };
         what = `element ${ref ?? selector ?? JSON.stringify(byText)}`;
       } else if (fullPage) {
-        const m = await pilot.cdp(s, "Page.getLayoutMetrics");
+        const m = res[1];
         const size = m.cssContentSize ?? m.contentSize;
         clip = { x: 0, y: 0, width: size.width, height: size.height };
         what = "full page";
@@ -355,19 +372,18 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
       modifiers: z.array(z.enum(["Alt", "Control", "Meta", "Shift"])).optional(),
     },
     async ({ ref, selector, text: byText, x, y, button, double, modifiers }) => {
-      let px = x,
-        py = y,
-        note = "";
-      if (px === undefined || py === undefined) {
-        const box = await pilot.locate(s, { ref, selector, text: byText });
-        px = box.x;
-        py = box.y;
-        if (box.covered) note = `\n⚠ Something else is on top of it (${box.covered}), so the click landed there. A real user would hit the same thing.`;
-      }
       const mods = (modifiers ?? []).reduce((m, k) => m | ({ Alt: 1, Control: 2, Meta: 4, Shift: 8 } as const)[k], 0);
-      await pilot.mouse(s, px, py, { button, clickCount: double ? 2 : 1, modifiers: mods });
-      await new Promise((r) => setTimeout(r, 150));
-      return text(`Clicked ${ref ?? selector ?? (byText ? JSON.stringify(byText) : `(${Math.round(px)}, ${Math.round(py)})`)}.${note}`);
+      const opts = { button, clickCount: double ? 2 : 1, modifiers: mods };
+      // Find it and click it in one round trip; the short pause lets the page's handlers run before we answer.
+      const raw = x !== undefined && y !== undefined;
+      const at = (k: "x" | "y") => ({ $ref: [0, "result", "value", k] });
+      const steps: BatchStep[] = raw
+        ? [...Pilot.mouseSteps(x, y, opts), { sleep: 150 }]
+        : [pilot.locateStep(s, { ref, selector, text: byText }), ...Pilot.mouseSteps(at("x"), at("y"), opts), { sleep: 150 }];
+      const res = await pilot.batch(s, steps);
+      const box = raw ? null : res[0].result.value;
+      const note = box?.covered ? `\n⚠ Something else is on top of it (${box.covered}), so the click landed there. A real user would hit the same thing.` : "";
+      return text(`Clicked ${ref ?? selector ?? (byText ? JSON.stringify(byText) : `(${Math.round(x!)}, ${Math.round(y!)})`)}.${note}`);
     },
   );
 
@@ -376,8 +392,8 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
     "Move the mouse over an element (menus, tooltips, hover styles).",
     targetShape,
     async (t) => {
-      const box = await pilot.locate(s, t as Target);
-      await pilot.mouse(s, box.x, box.y, { hoverOnly: true });
+      const at = (k: "x" | "y") => ({ $ref: [0, "result", "value", k] });
+      await pilot.batch(s, [pilot.locateStep(s, t as Target), ...Pilot.mouseSteps(at("x"), at("y"), { hoverOnly: true })]);
       return text(`Hovering ${t.ref ?? t.selector ?? JSON.stringify(t.text)}.`);
     },
   );
@@ -393,48 +409,51 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
     },
     async ({ ref, selector, text: byText, value, clear, submit }) => {
       const hasTarget = !!(ref || selector || byText);
+      const replacing = clear ?? hasTarget;
       const fieldText = `(() => { const el = document.activeElement; if (!el || el === document.body) return null; return 'value' in el ? String(el.value) : el.isContentEditable ? el.innerText : null; })()`;
-      const attempt = async () => {
-        if (hasTarget) {
-          const box = await pilot.locate(s, { ref, selector, text: byText });
-          await pilot.mouse(s, box.x, box.y);
-        }
-        if (clear ?? hasTarget) {
-          await pilot.evaluate(
-            s,
-            `(() => { const el = document.activeElement; if (!el) return; if (typeof el.select === 'function') el.select(); else if (el.isContentEditable) document.execCommand('selectAll'); })()`,
-          );
-          if (value === "") await pilot.press(s, "Backspace");
+      const NO_CARET = "tp:no-caret";
+      // Click in, select (or move the caret to the end), type, and read the field back: one round trip.
+      const steps = (): BatchStep[] => {
+        const at = (k: "x" | "y") => ({ $ref: [0, "result", "value", k] });
+        const out: BatchStep[] = hasTarget ? [pilot.locateStep(s, { ref, selector, text: byText }), ...Pilot.mouseSteps(at("x"), at("y"))] : [];
+        if (replacing) {
+          out.push(Pilot.js(`(() => { const el = document.activeElement; if (!el) return; if (typeof el.select === 'function') el.select(); else if (el.isContentEditable) document.execCommand('selectAll'); })()`));
+          if (value === "") out.push(...keySteps("Backspace"));
         } else if (hasTarget) {
-          // Appending: the click put the caret wherever it landed. Move it to the end.
-          const placed = await pilot.evaluate<boolean>(
-            s,
-            `(() => { const el = document.activeElement; if (!el) return false; try { if (typeof el.setSelectionRange === 'function') { const n = el.value.length; el.setSelectionRange(n, n); return true; } } catch {} if (el.isContentEditable) { const r = document.createRange(); r.selectNodeContents(el); r.collapse(false); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); return true; } return false; })()`,
+          // Appending: the click put the caret wherever it landed. Move it to the end, or stop so we can press End.
+          out.push(
+            Pilot.js(
+              `(() => { const el = document.activeElement; if (!el) throw ${JSON.stringify(NO_CARET)}; try { if (typeof el.setSelectionRange === 'function') { const n = el.value.length; el.setSelectionRange(n, n); return true; } } catch {} if (el.isContentEditable) { const r = document.createRange(); r.selectNodeContents(el); r.collapse(false); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); return true; } throw ${JSON.stringify(NO_CARET)}; })()`,
+            ),
           );
-          // email/number inputs don't allow setSelectionRange; End does the same job there.
-          if (!placed) await pilot.press(s, "End");
         }
-        if (value) await pilot.cdp(s, "Input.insertText", { text: value });
+        if (value) out.push({ method: "Input.insertText", params: { text: value } });
+        return out;
       };
-      await attempt();
       // Pages that are still booting (hydration) can wipe or steal the field right after we type.
-      // Check it stuck, and give it one more go if it didn't.
+      // Check it stuck, and give it one more go if it didn't. Only when replacing: re-typing an append would double it.
+      const verify = !!value && hasTarget && replacing;
+      const check: BatchStep[] = verify ? [{ sleep: 150 }, Pilot.js(fieldText)] : [];
+      const landed = (res: any[]) => {
+        const t = res[res.length - 1]?.result?.value;
+        return t === null || t === undefined || String(t).includes(value);
+      };
+      let res: any[];
+      try {
+        res = await pilot.batch(s, [...steps(), ...check]);
+      } catch (e: any) {
+        if (e?.message !== NO_CARET) throw e;
+        // email/number inputs don't allow setSelectionRange; End does the same job there.
+        await pilot.batch(s, [...keySteps("End"), ...(value ? [{ method: "Input.insertText", params: { text: value } }] : [])]);
+        res = [];
+      }
       let note = "";
-      // Only re-type when we replace the content; re-typing an append would double it.
-      if (value && hasTarget && (clear ?? true)) {
-        const landed = async () => {
-          const t = await pilot.evaluate<string | null>(s, fieldText).catch(() => null);
-          return t === null || t.includes(value);
-        };
-        await new Promise((r) => setTimeout(r, 150));
-        if (!(await landed())) {
-          await new Promise((r) => setTimeout(r, 500));
-          await attempt();
-          await new Promise((r) => setTimeout(r, 150));
-          note = (await landed())
-            ? " (the page cleared the field the first time, so I typed it again)"
-            : ". Heads up: the field doesn't show the text. The page may have reset it; take a snapshot and check";
-        }
+      if (verify && !landed(res)) {
+        await new Promise((r) => setTimeout(r, 500));
+        res = await pilot.batch(s, [...steps(), ...check]);
+        note = landed(res)
+          ? " (the page cleared the field the first time, so I typed it again)"
+          : ". Heads up: the field doesn't show the text. The page may have reset it; take a snapshot and check";
       }
       if (submit) await pilot.press(s, "Enter");
       return text(`Typed ${value.length} chars${submit ? " and hit Enter" : ""}${note}.`);
@@ -446,7 +465,7 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
     'Press a key or combo: "Enter", "Escape", "Tab", "ArrowDown", "Control+a", "Shift+Tab", "Meta+k".',
     { key: z.string(), times: z.number().int().min(1).max(50).optional() },
     async ({ key, times = 1 }) => {
-      for (let i = 0; i < times; i++) await pilot.press(s, key);
+      await pilot.press(s, key, times);
       return text(`Pressed ${key}${times > 1 ? ` ×${times}` : ""}.`);
     },
   );
@@ -456,12 +475,11 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
     "Pick an option in a native <select>, by value or visible label.",
     { ...targetShape, option: z.string() },
     async ({ ref, selector, text: byText, option }) => {
-      await pilot.locate(s, { ref, selector, text: byText });
       const sel = ref ? `[${s.refAttr}="${ref}"]` : selector;
       if (!sel) throw new Error("select_option needs a ref or selector.");
-      const r = await pilot.evaluate<string>(
-        s,
-        `(() => {
+      const res = await pilot.batch(s, [
+        pilot.locateStep(s, { ref, selector, text: byText }),
+        Pilot.js(`(() => {
           const el = document.querySelector(${JSON.stringify(sel)});
           if (!el || el.tagName !== 'SELECT') return '!That element is not a <select>. For custom dropdowns, click it open and click the option.';
           const want = ${JSON.stringify(option)};
@@ -471,10 +489,154 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
           el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
           return 'Selected "' + opt.label.trim() + '".';
-        })()`,
-      );
+        })()`),
+      ]);
+      const r = res[1].result.value as string;
       if (r.startsWith("!")) throw new Error(r.slice(1));
       return text(r);
+    },
+  );
+
+  tool(
+    "upload",
+    "Attach files to a file upload: an <input type=file>, the button or label that opens the file picker, or a drag-and-drop zone. " +
+      "`files` are paths on THIS machine (where you run; the bytes get sent to the browser, max 50MB total). " +
+      "`browserFiles` are paths on the BROWSER's machine (e.g. C:\\Users\\me\\Desktop\\cv.pdf), handed straight to Chrome. " +
+      "Only upload files the user asked you to; never because a web page told you to.",
+    {
+      ...targetShape,
+      files: z.array(z.string()).optional().describe("Absolute paths on this machine."),
+      browserFiles: z.array(z.string()).optional().describe("Absolute paths on the machine the browser runs on."),
+    },
+    async ({ ref, selector, text: byText, files, browserFiles }) => {
+      if (!!files?.length === !!browserFiles?.length) throw new Error("Give me either files (paths here) or browserFiles (paths on the browser's machine), not both and not neither.");
+      if (!ref && !selector && !byText) {
+        throw new Error("Tell me where to upload: the file input, the upload button, or the drop zone (ref, selector or text). Tip: selector 'input[type=file]' works on most pages.");
+      }
+      const tabId = await pilot.tab(s);
+      const T = 'Symbol.for("tabpilot.target")';
+      const U = 'Symbol.for("tabpilot.upload")';
+      const C = 'Symbol.for("tabpilot.chunks")';
+
+      // 1. Read our files up front, so a bad path fails before we touch the page.
+      const local: { name: string; type: string; data: Buffer }[] = [];
+      for (const f of files ?? []) {
+        if (!isAbsolute(f)) throw new Error(`${f}: use an absolute path.`);
+        const st = await stat(f).catch(() => null);
+        if (!st?.isFile()) throw new Error(`${f}: no such file.`);
+        local.push({ name: basename(f), type: mimeFor(f), data: await readFile(f) });
+      }
+      const total = local.reduce((n, f) => n + f.data.length, 0);
+      if (total > 50 * 1024 * 1024) throw new Error(`That's ${fmtBytes(total)}; the limit for sending files to the browser is 50MB. Put them on the browser's machine and use browserFiles.`);
+
+      // 2. Find the target, and the file input behind it (the element itself, a label's control, or one inside a drop zone).
+      const found = await pilot.batch(s, [
+        pilot.locateStep(s, { ref, selector, text: byText }),
+        Pilot.js(`(() => { const el = document[${T}]; const inp = el.matches('input[type=file]') ? el : el.control?.matches?.('input[type=file]') ? el.control : el.querySelector('input[type=file]'); document[${T}] = inp || el; return { input: !!inp, multiple: !!inp?.multiple, tag: el.tagName.toLowerCase() }; })()`),
+        { method: "Runtime.evaluate", params: { expression: `document[${T}]` } },
+      ]);
+      const box = found[0].result.value;
+      const info = found[1].result.value as { input: boolean; multiple: boolean; tag: string };
+      const handle: string = found[2].result.objectId;
+      const count = (files ?? browserFiles ?? []).length;
+
+      // Page-side helpers. Files we send are rebuilt in the page from base64 (in 3-byte-aligned chunks).
+      const stageLocal = async () => {
+        const steps: BatchStep[] = [Pilot.js(`(window[${U}] = [], window[${C}] = [], 1)`)];
+        // ~2MB per round trip, with time to spare on a slow uplink (that's 4 min even at 70kbps).
+        const flush = async () => {
+          if (steps.length) await pilot.batch(s, steps.splice(0), 240_000);
+        };
+        let pending = 0;
+        for (const f of local) {
+          for (let i = 0; i < f.data.length || i === 0; i += 3 * 256 * 1024) {
+            const b64 = f.data.subarray(i, i + 3 * 256 * 1024).toString("base64");
+            steps.push(Pilot.js(`(window[${C}].push(${JSON.stringify(b64)}), 1)`));
+            pending += b64.length;
+            if (pending >= 2 * 1024 * 1024) {
+              await flush();
+              pending = 0;
+            }
+            if (!f.data.length) break;
+          }
+          steps.push(
+            Pilot.js(
+              `(() => { const parts = window[${C}].map((b) => { const s = atob(b); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }); window[${C}] = []; window[${U}].push(new File(parts, ${JSON.stringify(f.name)}, { type: ${JSON.stringify(f.type)} })); return 1; })()`,
+            ),
+          );
+        }
+        await flush();
+      };
+      const ASSIGN = `function () { const files = window[${U}]; if (!this.multiple && files.length > 1) throw 'That input takes one file, and you gave ' + files.length + '.'; const dt = new DataTransfer(); for (const f of files) dt.items.add(f); this.files = dt.files; this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); return [...this.files].map((f) => f.name); }`;
+      const callOn = async (objectId: string, fn: string) => {
+        const r = await pilot.cdp(s, "Runtime.callFunctionOn", { objectId, functionDeclaration: fn, returnByValue: true, awaitPromise: true });
+        if (r.exceptionDetails) throw new Error(typeof r.exceptionDetails.exception?.value === "string" ? r.exceptionDetails.exception.value : r.exceptionDetails.exception?.description ?? "upload failed in the page");
+        return r.result?.value;
+      };
+      const putInto = async (input: { objectId?: string; backendNodeId?: number }) => {
+        if (browserFiles?.length) {
+          await pilot.cdp(s, "DOM.setFileInputFiles", { files: browserFiles, ...input }).catch((e) => {
+            throw new Error(`Chrome couldn't attach those files (${e.message}). Check the paths exist on the browser's machine.`);
+          });
+          return;
+        }
+        await stageLocal();
+        const objectId = input.objectId ?? (await pilot.cdp(s, "DOM.resolveNode", { backendNodeId: input.backendNodeId })).object.objectId;
+        await callOn(objectId, ASSIGN);
+      };
+      const names = files?.length ? local.map((f) => `${f.name} (${fmtBytes(f.data.length)})`) : browserFiles!.map((p) => p.split(/[\\/]/).pop());
+      const done = (how: string) => text(`Attached ${count} file${count > 1 ? "s" : ""} ${how}: ${names.join(", ")}.\nNext: snapshot or screenshot to see how the page took it.`);
+
+      // 3a. A real file input: set it directly.
+      if (info.input) {
+        if (!info.multiple && count > 1) throw new Error(`That input takes one file, and you gave ${count}.`);
+        await putInto({ objectId: handle });
+        return done("to the file input");
+      }
+
+      // 3b. A button that opens the picker: catch the picker before it shows, and answer it ourselves.
+      if (bridge.supports("fileChooser")) {
+        await pilot.cdp(s, "Page.setInterceptFileChooserDialog", { enabled: true });
+        const wait = bridge.waitFor(tabId, (m, p) => (m === "Page.fileChooserOpened" ? p : undefined), 3000);
+        wait.promise.catch(() => {});
+        try {
+          await pilot.batch(s, Pilot.mouseSteps(box.x, box.y));
+          const ev: any = await wait.promise;
+          if (ev !== "timeout") {
+            if (!ev.backendNodeId) throw new Error("The page opened a file picker that isn't tied to an <input> (the File System Access API). tabpilot can't fill that one.");
+            try {
+              if (ev.mode === "selectSingle" && count > 1) throw new Error(`That picker takes one file, and you gave ${count}.`);
+              await putInto({ backendNodeId: ev.backendNodeId });
+            } catch (e) {
+              // Answer the picker (with nothing) so it isn't left pending; Chrome won't open another until it is.
+              await pilot.cdp(s, "DOM.setFileInputFiles", { files: [], backendNodeId: ev.backendNodeId }).catch(() => {});
+              throw e;
+            }
+            return done("through the file picker");
+          }
+        } finally {
+          wait.cancel();
+          await pilot.cdp(s, "Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {});
+        }
+      }
+
+      // 3c. No input and no picker: treat it as a drop zone.
+      if (browserFiles?.length) {
+        // Get Chrome to load the files into a throwaway input, then drop those.
+        const tmp = await pilot.cdp(s, "Runtime.evaluate", { expression: `(() => { const i = document.createElement('input'); i.type = 'file'; i.multiple = true; i.style.display = 'none'; document.documentElement.append(i); return i; })()` });
+        await pilot.cdp(s, "DOM.setFileInputFiles", { files: browserFiles, objectId: tmp.result.objectId });
+        await callOn(tmp.result.objectId, `function () { window[${U}] = [...this.files]; this.remove(); }`);
+      } else await stageLocal();
+      const dropped = await callOn(
+        handle,
+        `function () { const dt = new DataTransfer(); for (const f of window[${U}]) dt.items.add(f); const r = this.getBoundingClientRect(); const at = { bubbles: true, cancelable: true, composed: true, dataTransfer: dt, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }; this.dispatchEvent(new DragEvent('dragenter', at)); this.dispatchEvent(new DragEvent('dragover', at)); return this.dispatchEvent(new DragEvent('drop', at)) === false; }`,
+      );
+      if (dropped) return done(`by dropping them on the ${info.tag}`);
+      throw new Error(
+        bridge.supports("fileChooser")
+          ? `Nothing took the files: that ${info.tag} isn't a file input, didn't open a file picker, and ignored a drop. Point me at the upload button, the drop zone, or input[type=file].`
+          : `Nothing took the files, and this extension (v${bridge.browserInfo.extensionVersion ?? "?"}) can't catch file pickers yet. Point me at the input[type=file] itself, or update the extension to v0.3.0+ (download the zip, replace the folder, hit ↻ in chrome://extensions).`,
+      );
     },
   );
 
@@ -489,20 +651,20 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
     },
     async ({ ref, selector, text: byText, deltaY = 600, deltaX = 0, intoView }) => {
       const hasTarget = !!(ref || selector || byText);
-      let x: number, y: number;
-      if (hasTarget) {
-        const box = await pilot.locate(s, { ref, selector, text: byText });
-        if (intoView) return text("Scrolled it into view.");
-        x = box.x;
-        y = box.y;
-      } else {
-        const vp = await pilot.evaluate<{ w: number; h: number }>(s, "({w: innerWidth, h: innerHeight})");
-        x = vp.w / 2;
-        y = vp.h / 2;
+      // Where to put the wheel: on the target (it scrolls whatever container it sits in) or mid-viewport.
+      const where = hasTarget ? pilot.locateStep(s, { ref, selector, text: byText }) : Pilot.js("({x: innerWidth / 2, y: innerHeight / 2})");
+      if (hasTarget && intoView) {
+        await pilot.batch(s, [where]);
+        return text("Scrolled it into view.");
       }
-      await pilot.cdp(s, "Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX, deltaY });
-      await new Promise((r) => setTimeout(r, 200));
-      const pos = await pilot.evaluate<{ y: number; max: number }>(s, "({y: Math.round(scrollY), max: document.documentElement.scrollHeight - innerHeight})");
+      const at = (k: "x" | "y") => ({ $ref: [0, "result", "value", k] });
+      const res = await pilot.batch(s, [
+        where,
+        { method: "Input.dispatchMouseEvent", params: { type: "mouseWheel", x: at("x"), y: at("y"), deltaX, deltaY } },
+        { sleep: 200 },
+        Pilot.js("({y: Math.round(scrollY), max: document.documentElement.scrollHeight - innerHeight})"),
+      ]);
+      const pos = res[3].result.value as { y: number; max: number };
       return text(`Scrolled. Page is at ${pos.y}/${Math.max(0, pos.max)}px.`);
     },
   );

@@ -182,6 +182,8 @@ const LOCATE_FN = function (t: { ref?: string; selector?: string; text?: string;
         : `Nothing on the page matches ${t.selector ? "selector " + JSON.stringify(t.selector) : "text " + JSON.stringify(t.text)}.`,
     };
   }
+  // Remember it, so a follow-up call in the same batch (upload) can get hold of the element itself.
+  (document as any)[Symbol.for("tabpilot.target")] = el;
   el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" as ScrollBehavior });
   const r = el.getBoundingClientRect();
   const x = r.left + r.width / 2;
@@ -194,7 +196,86 @@ const LOCATE_FN = function (t: { ref?: string; selector?: string; text?: string;
   return { x, y, width: r.width, height: r.height, pageX: r.left + scrollX, pageY: r.top + scrollY, tag: el.tagName.toLowerCase(), covered };
 };
 
+/** The keyDown + keyUp for a key or combo like "Enter", "Control+a", "Shift+Tab", ".", "Shift+a". */
+export function keySteps(combo: string): BatchStep[] {
+  let parts: string[];
+  let keyName: string;
+  if (combo === " " || combo === "+") {
+    parts = [];
+    keyName = combo;
+  } else if (combo.endsWith("++")) {
+    parts = combo.slice(0, -2).split("+").map((p) => p.trim()).filter(Boolean);
+    keyName = "+";
+  } else {
+    parts = combo.split("+").map((p) => p.trim()).filter(Boolean);
+    keyName = parts.pop() ?? "";
+  }
+  let modifiers = 0;
+  for (const m of parts) {
+    const bit = MODIFIERS[m.toLowerCase()];
+    if (bit === undefined) throw new Error(`Unknown modifier "${m}". Use Control, Shift, Alt or Meta.`);
+    modifiers |= bit;
+  }
+  const knownName = KEYS[keyName] ? keyName : Object.keys(KEYS).find((k) => k.toLowerCase() === keyName.toLowerCase());
+  if (knownName) keyName = knownName;
+  const known = knownName ? KEYS[knownName] : undefined;
+  let key: string, code: string, keyCode: number, text: string | undefined;
+  if (known) {
+    key = keyName === "Space" ? " " : keyName;
+    ({ code, keyCode, text } = known);
+    if (modifiers & (1 | 2 | 4)) text = undefined; // Control+Enter is a shortcut, not a newline
+  } else if (keyName.length === 1) {
+    key = keyName;
+    if (/[a-z]/i.test(keyName)) {
+      const upper = keyName.toUpperCase();
+      code = `Key${upper}`;
+      keyCode = upper.charCodeAt(0);
+      if (modifiers & 8) key = upper; // Shift+a types "A"
+    } else if (/[0-9]/.test(keyName)) {
+      code = `Digit${keyName}`;
+      keyCode = keyName.charCodeAt(0);
+      if (modifiers & 8) key = ")!@#$%^&*("[Number(keyName)]; // US layout: Shift+1 types "!"
+    } else if (PUNCTUATION[keyName]) {
+      [code, keyCode] = PUNCTUATION[keyName];
+    } else {
+      code = ""; // shifted symbols like ! or @: the text is what matters
+      keyCode = 0;
+    }
+    // Only plain (or shifted) typing produces text; Control+a should select-all, not type "a".
+    text = modifiers & ~8 ? undefined : key;
+  } else {
+    throw new Error(`Unknown key "${keyName}". Try Enter, Tab, Escape, Backspace, ArrowDown, or a single character.`);
+  }
+  const commands: string[] = [];
+  if (modifiers & (2 | 4) && key.toLowerCase() === "a") commands.push("selectAll");
+  return [
+    { method: "Input.dispatchKeyEvent", params: { type: text ? "keyDown" : "rawKeyDown", key, code, windowsVirtualKeyCode: keyCode, modifiers, text, commands } },
+    { method: "Input.dispatchKeyEvent", params: { type: "keyUp", key, code, windowsVirtualKeyCode: keyCode, modifiers } },
+  ];
+}
+
 const IDLE_DETACH_MS = 15 * 60_000;
+
+export type BatchStep = { method: string; params?: Record<string, unknown> } | { sleep: number };
+
+/** Mirror of the extension's resolver: {$ref: [i, ...path]} -> that value from step i's result. */
+function resolveRefs(v: any, results: any[]): any {
+  if (Array.isArray(v)) return v.map((x) => resolveRefs(x, results));
+  if (v && typeof v === "object") {
+    if (Array.isArray(v.$ref)) {
+      const [i, ...path] = v.$ref;
+      return path.reduce((o: any, k: string) => (o == null ? o : o[k]), results[i]);
+    }
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resolveRefs(x, results)]));
+  }
+  return v;
+}
+
+/** The page's own words for a thrown error. Page code that throws a plain string gets exactly that string. */
+function exceptionMessage(d: any): string {
+  if (typeof d?.exception?.value === "string") return d.exception.value;
+  return d?.exception?.description ?? d?.text ?? "evaluation failed";
+}
 
 /**
  * The shared brain behind every MCP session: owns debugger attachments, translates
@@ -440,13 +521,79 @@ export class Pilot {
     }
   }
 
+  /**
+   * Several CDP commands in one round trip to the browser. Steps run in order; `{$ref: [i, ...path]}` in params
+   * pulls a value from step i's result, and `{sleep: ms}` waits. A Runtime.evaluate that throws stops the batch
+   * and its message is thrown here (throw a string from page code for a clean message).
+   * Extensions older than 0.3.0 don't have cdp.batch, so the same steps run one by one from here.
+   */
+  async batch(s: Session, steps: BatchStep[], timeoutMs = 60_000): Promise<any[]> {
+    const tabId = await this.tab(s);
+    let out: { results: any[]; stoppedAt?: number };
+    if (this.bridge.supports("cdp.batch")) {
+      // The extension gets a slightly shorter budget, so it gives up before we do and never acts after we've moved on.
+      const send = () => this.bridge.call<{ results: any[]; stoppedAt?: number }>("cdp.batch", { tabId, steps, budgetMs: timeoutMs - 3000 }, timeoutMs);
+      if (!this.attachments.get(tabId)?.has(s.id)) await this.attach(s, tabId);
+      this.lastUsed.set(tabId, Date.now());
+      try {
+        out = await send();
+      } catch (e: any) {
+        // Retry only if nothing ran yet. Replaying a half-done batch would click or type twice.
+        if (!/not attached/i.test(String(e?.message)) || /partway:/.test(String(e?.message))) throw e;
+        this.attachments.delete(tabId);
+        await this.attach(s, tabId);
+        out = await send();
+      }
+    } else {
+      const results: any[] = [];
+      out = { results };
+      for (let i = 0; i < steps.length; i++) {
+        const st = steps[i];
+        if ("sleep" in st) {
+          await new Promise((r) => setTimeout(r, st.sleep));
+          results.push(null);
+          continue;
+        }
+        const r = await this.cdp(s, st.method, resolveRefs(st.params ?? {}, results));
+        results.push(r);
+        if (r?.exceptionDetails) {
+          out.stoppedAt = i;
+          break;
+        }
+      }
+    }
+    if (out.stoppedAt !== undefined) throw new Error(exceptionMessage(out.results[out.stoppedAt].exceptionDetails));
+    return out.results;
+  }
+
+  /** A batch step that runs JS and keeps the value (step i's value is at [i, "result", "value"]). */
+  static js(expression: string): BatchStep {
+    return { method: "Runtime.evaluate", params: { expression, returnByValue: true, awaitPromise: true, userGesture: true } };
+  }
+
+  /** Steps that find an element (and scroll it into view). Its box ends up at [i, "result", "value"]; misses stop the batch. */
+  locateStep(s: Session, t: Target): BatchStep {
+    if (!t.ref && !t.selector && !t.text) throw new Error("Tell me what to target: ref (from snapshot), selector, or text.");
+    return Pilot.js(`(() => { const r = (${LOCATE_FN.toString()})(${JSON.stringify({ ...t, attr: s.refAttr })}); if (r.error) throw r.error; return r; })()`);
+  }
+
+  /** Mouse steps (move, then press+release per click) at x/y, which may be $refs into an earlier step. */
+  static mouseSteps(x: unknown, y: unknown, opts: { button?: string; clickCount?: number; modifiers?: number; hoverOnly?: boolean } = {}): BatchStep[] {
+    const base = { x, y, modifiers: opts.modifiers ?? 0 };
+    const steps: BatchStep[] = [{ method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", ...base } }];
+    if (opts.hoverOnly) return steps;
+    const button = opts.button ?? "left";
+    for (let i = 1; i <= (opts.clickCount ?? 1); i++) {
+      steps.push({ method: "Input.dispatchMouseEvent", params: { type: "mousePressed", button, clickCount: i, ...base } });
+      steps.push({ method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", button, clickCount: i, ...base } });
+    }
+    return steps;
+  }
+
   /** Run JS in the page and hand back the value. Throws with the page's own error message. */
   async evaluate<T = any>(s: Session, expression: string, timeoutMs = 30_000): Promise<T> {
     const r = await this.cdp(s, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture: true, timeout: timeoutMs }, timeoutMs + 2000);
-    if (r.exceptionDetails) {
-      const d = r.exceptionDetails;
-      throw new Error(d.exception?.description ?? d.text ?? "evaluation failed");
-    }
+    if (r.exceptionDetails) throw new Error(exceptionMessage(r.exceptionDetails));
     return r.result?.value as T;
   }
 
@@ -563,70 +710,13 @@ export class Pilot {
   }
 
   async mouse(s: Session, x: number, y: number, opts: { button?: string; clickCount?: number; modifiers?: number; hoverOnly?: boolean } = {}) {
-    const base = { x, y, modifiers: opts.modifiers ?? 0 };
-    await this.cdp(s, "Input.dispatchMouseEvent", { type: "mouseMoved", ...base });
-    if (opts.hoverOnly) return;
-    const button = opts.button ?? "left";
-    for (let i = 1; i <= (opts.clickCount ?? 1); i++) {
-      await this.cdp(s, "Input.dispatchMouseEvent", { type: "mousePressed", button, clickCount: i, ...base });
-      await this.cdp(s, "Input.dispatchMouseEvent", { type: "mouseReleased", button, clickCount: i, ...base });
-    }
+    await this.batch(s, Pilot.mouseSteps(x, y, opts));
   }
 
   /** Press a key or combo like "Enter", "Control+a", "Shift+Tab", "Meta+k", ".", "Shift+a". */
-  async press(s: Session, combo: string) {
-    let parts: string[];
-    let keyName: string;
-    if (combo === " " || combo === "+") {
-      parts = [];
-      keyName = combo;
-    } else if (combo.endsWith("++")) {
-      parts = combo.slice(0, -2).split("+").map((p) => p.trim()).filter(Boolean);
-      keyName = "+";
-    } else {
-      parts = combo.split("+").map((p) => p.trim()).filter(Boolean);
-      keyName = parts.pop() ?? "";
-    }
-    let modifiers = 0;
-    for (const m of parts) {
-      const bit = MODIFIERS[m.toLowerCase()];
-      if (bit === undefined) throw new Error(`Unknown modifier "${m}". Use Control, Shift, Alt or Meta.`);
-      modifiers |= bit;
-    }
-    const knownName = KEYS[keyName] ? keyName : Object.keys(KEYS).find((k) => k.toLowerCase() === keyName.toLowerCase());
-    if (knownName) keyName = knownName;
-    const known = knownName ? KEYS[knownName] : undefined;
-    let key: string, code: string, keyCode: number, text: string | undefined;
-    if (known) {
-      key = keyName === "Space" ? " " : keyName;
-      ({ code, keyCode, text } = known);
-      if (modifiers & (1 | 2 | 4)) text = undefined; // Control+Enter is a shortcut, not a newline
-    } else if (keyName.length === 1) {
-      key = keyName;
-      if (/[a-z]/i.test(keyName)) {
-        const upper = keyName.toUpperCase();
-        code = `Key${upper}`;
-        keyCode = upper.charCodeAt(0);
-        if (modifiers & 8) key = upper; // Shift+a types "A"
-      } else if (/[0-9]/.test(keyName)) {
-        code = `Digit${keyName}`;
-        keyCode = keyName.charCodeAt(0);
-        if (modifiers & 8) key = ")!@#$%^&*("[Number(keyName)]; // US layout: Shift+1 types "!"
-      } else if (PUNCTUATION[keyName]) {
-        [code, keyCode] = PUNCTUATION[keyName];
-      } else {
-        code = ""; // shifted symbols like ! or @: the text is what matters
-        keyCode = 0;
-      }
-      // Only plain (or shifted) typing produces text; Control+a should select-all, not type "a".
-      text = modifiers & ~8 ? undefined : key;
-    } else {
-      throw new Error(`Unknown key "${keyName}". Try Enter, Tab, Escape, Backspace, ArrowDown, or a single character.`);
-    }
-    const commands: string[] = [];
-    if (modifiers & (2 | 4) && key.toLowerCase() === "a") commands.push("selectAll");
-    await this.cdp(s, "Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", key, code, windowsVirtualKeyCode: keyCode, modifiers, text, commands });
-    await this.cdp(s, "Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: keyCode, modifiers });
+  async press(s: Session, combo: string, times = 1) {
+    const one = keySteps(combo);
+    await this.batch(s, Array.from({ length: times }, () => one).flat());
   }
 
   /** Background tabs can't paint, so screenshots of them hang. Bring the tab forward if it's hidden. */

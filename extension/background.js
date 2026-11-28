@@ -29,7 +29,58 @@ const FORWARD = new Set([
   "Page.javascriptDialogOpening",
   "Page.navigatedWithinDocument",
   "Page.lifecycleEvent", // filtered to "load" below; the rest is noise
+  "Page.fileChooserOpened", // for upload: only fires while the daemon has asked Chrome to intercept the picker
 ]);
+
+// CDP events are big (stack traces, timing tables, data: URLs inlined into request URLs): a single Google
+// load is ~2MB of them. Over a remote link that backs up everything else, including the "page loaded" event
+// the daemon is waiting on. Send only what the daemon actually reads.
+const MAX_POST = 64 * 1024;
+const trimUrl = (u) => (typeof u === "string" && u.startsWith("data:") && u.length > 300 ? `${u.slice(0, 120)}…(${u.length} chars)` : u);
+const firstFrame = (st) => (st?.callFrames?.length ? { callFrames: [st.callFrames[0]] } : undefined);
+const SLIM = {
+  "Network.requestWillBeSent": (p) => {
+    const big = typeof p.request.postData === "string" && p.request.postData.length > MAX_POST;
+    return {
+      requestId: p.requestId,
+      type: p.type,
+      request: {
+        method: p.request.method,
+        url: trimUrl(p.request.url),
+        headers: p.request.headers,
+        // A big body stays in the browser; network_detail fetches it on demand.
+        postData: big ? undefined : p.request.postData,
+        hasPostData: p.request.hasPostData || big,
+      },
+    };
+  },
+  "Network.responseReceived": (p) => ({
+    requestId: p.requestId,
+    type: p.type,
+    response: { status: p.response.status, statusText: p.response.statusText, mimeType: p.response.mimeType, headers: p.response.headers },
+  }),
+  "Network.loadingFinished": (p) => ({ requestId: p.requestId, encodedDataLength: p.encodedDataLength }),
+  "Network.loadingFailed": (p) => ({ requestId: p.requestId, canceled: p.canceled, blockedReason: p.blockedReason, errorText: p.errorText }),
+  "Runtime.consoleAPICalled": (p) => ({ type: p.type, args: p.args, stackTrace: firstFrame(p.stackTrace) }),
+  "Runtime.exceptionThrown": (p) => {
+    const d = p.exceptionDetails ?? {};
+    return { exceptionDetails: { text: d.text, url: d.url, lineNumber: d.lineNumber, exception: d.exception && { description: d.exception.description } } };
+  },
+  "Page.frameNavigated": (p) => ({ type: p.type, frame: { id: p.frame.id, parentId: p.frame.parentId, loaderId: p.frame.loaderId, url: trimUrl(p.frame.url) } }),
+};
+
+// Replace {"$ref": [step, ...path]} in a batch step's params with a value from an earlier step's result.
+function resolveRefs(v, results) {
+  if (Array.isArray(v)) return v.map((x) => resolveRefs(x, results));
+  if (v && typeof v === "object") {
+    if (Array.isArray(v.$ref)) {
+      const [i, ...path] = v.$ref;
+      return path.reduce((o, k) => (o == null ? o : o[k]), results[i]);
+    }
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resolveRefs(x, results)]));
+  }
+  return v;
+}
 
 let ws = null;
 let channel = null;
@@ -77,6 +128,12 @@ function paintBadge() {
 let activity = null;
 let flightTimer = null;
 function describe(method, params) {
+  if (method === "cdp.batch") {
+    // Name the batch after the step that does something visible (the click, not the "find it" before it).
+    const steps = (params.steps ?? []).filter((st) => st.method);
+    const main = steps.find((st) => st.method !== "Runtime.evaluate") ?? steps[0];
+    return main ? describe("cdp", { method: main.method, params: main.params }) : undefined;
+  }
   if (method === "cdp") {
     const m = params.method;
     if (m === "Input.dispatchMouseEvent") return params.params?.type === "mouseWheel" ? "scrolling" : params.params?.type === "mouseMoved" ? "moving the mouse" : "clicking";
@@ -89,6 +146,7 @@ function describe(method, params) {
         "Input.insertText": "typing",
         "Input.dispatchKeyEvent": "pressing keys",
         "Runtime.evaluate": "reading the page",
+        "DOM.setFileInputFiles": "attaching files",
         "Network.getResponseBody": "inspecting network traffic",
         "Network.getRequestPostData": "inspecting network traffic",
         "Emulation.setDeviceMetricsOverride": "resizing the viewport",
@@ -340,7 +398,42 @@ const handlers = {
   cdp: ({ tabId, method, params }) => {
     if (released.has(tabId)) throw new Error(`The user took back tab ${tabId}. Ask them before grabbing it again, then call tab_select with force: true.`);
     if (!attached.has(tabId)) throw new Error("tabpilot: not attached");
+    if (method === "Page.setInterceptFileChooserDialog") {
+      if (params?.enabled) intercepting.add(tabId);
+      else intercepting.delete(tabId);
+    }
     return chrome.debugger.sendCommand({ tabId }, method, params ?? {});
+  },
+
+  // Several CDP commands in one round trip (locate + mouse down + mouse up, say). Steps run in order;
+  // {"$ref": [i, ...path]} pulls a value out of step i's result, {"sleep": ms} waits. A Runtime.evaluate that
+  // throws stops the batch there, so "find the element" can veto "click it".
+  // budgetMs: the daemon stops waiting after this, so don't carry on clicking after it has moved on.
+  "cdp.batch": async ({ tabId, steps, budgetMs = 55_000 }) => {
+    const deadline = Date.now() + budgetMs;
+    const results = [];
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      if (Date.now() > deadline) throw new Error(`tabpilot: batch ran out of time after ${i} of ${steps.length} steps`);
+      if (step.sleep) {
+        await new Promise((r) => setTimeout(r, Math.min(step.sleep, 5000)));
+        results.push(null);
+        continue;
+      }
+      // Re-check every step: the user can pause or take the tab back in the middle of a batch.
+      if (paused) throw new Error(PAUSED_MSG);
+      let r;
+      try {
+        r = await handlers.cdp({ tabId, method: step.method, params: resolveRefs(step.params ?? {}, results) });
+      } catch (e) {
+        // Once a step has run, the daemon must not replay the batch (it would click or type twice).
+        if (i === 0) throw e;
+        throw new Error(`${e?.message ?? e} (partway: ${i} of ${steps.length} steps had run)`);
+      }
+      results.push(r);
+      if (r?.exceptionDetails) return { results, stoppedAt: i };
+    }
+    return { results };
   },
 };
 
@@ -349,7 +442,8 @@ const handlers = {
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.tabId == null || !FORWARD.has(method)) return;
   if (method === "Page.lifecycleEvent" && params.name !== "load") return;
-  channel?.send({ event: "cdp", tabId: source.tabId, method, params });
+  const slim = SLIM[method];
+  channel?.send({ event: "cdp", tabId: source.tabId, method, params: slim ? slim(params) : params });
 });
 
 chrome.debugger.onDetach.addListener((source, reason) => {
@@ -373,8 +467,18 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 
 // ---------------------------------------------------------------- the user's controls
 
+// Tabs where the daemon asked Chrome to catch the file picker (upload). If the user pauses mid-upload,
+// the daemon can't switch it back off, and the user's own upload buttons would silently do nothing.
+const intercepting = new Set();
+
 async function setPaused(value) {
   paused = value;
+  if (paused) {
+    for (const tabId of intercepting) {
+      await chrome.debugger.sendCommand({ tabId }, "Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {});
+    }
+    intercepting.clear();
+  }
   await chrome.storage.local.set({ paused });
   channel?.send({ event: "paused", paused });
   paintBadge();

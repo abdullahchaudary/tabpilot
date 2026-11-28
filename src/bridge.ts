@@ -96,6 +96,18 @@ export class Bridge extends EventEmitter {
   /** Random id the extension keeps per browser run. A new one means every tab id we know is stale. */
   instanceId: string | null = null;
 
+  /** Does the connected extension know this command? (Each was added in a known version.) */
+  supports(feature: "cdp.batch" | "fileChooser"): boolean {
+    // TABPILOT_COMPAT=1 pretends the extension is old, to test the fallbacks.
+    if (process.env.TABPILOT_COMPAT === "1") return false;
+    const since = { "cdp.batch": [0, 3, 0], fileChooser: [0, 3, 0] }[feature];
+    const have = (this.browserInfo.extensionVersion ?? "0").split(".").map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < 3; i++) {
+      if ((have[i] ?? 0) !== since[i]) return (have[i] ?? 0) > since[i];
+    }
+    return true;
+  }
+
   constructor(private cfg: Config) {
     super();
     this.setMaxListeners(100);

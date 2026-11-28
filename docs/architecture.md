@@ -56,7 +56,8 @@ a Manifest V3 service worker that:
 - dials the daemon (browsers can't *listen* for connections, so the extension always calls out)
 - does the pairing handshake and encrypts everything
 - runs a short list of commands: `tabs.list/get/create/close/activate`, `debugger.attach/detach`, and `cdp`, which is a raw `chrome.debugger.sendCommand`
-- forwards the CDP events the daemon cares about: console, exceptions, log entries, network lifecycle, page loads, dialogs
+- forwards the CDP events the daemon cares about: console, exceptions, log entries, network lifecycle, page loads, dialogs, file pickers. trimmed to the fields the daemon reads (no initiator stacks, no timing tables, `data:` URLs shortened), so a heavy page load doesn't clog a remote link
+- runs `cdp.batch`: several CDP commands in one round trip, where a step can use a value from an earlier step's result (`{"$ref": [0, "result", "value", "x"]}`). that's how "find the button, then click its center" is one trip instead of four
 - shows status, live activity and the tabs it holds in the popup, and gives you pause/resume, per-tab release, disconnect and MAYDAY (plus keyboard shortcuts)
 
 **keeping the service worker alive.** MV3 kills idle service workers. Chrome 116+ keeps one alive while its WebSocket is busy, so the extension pings every 20s. a 30-second `chrome.alarms` alarm wakes it back up to reconnect if Chrome killed it anyway. reconnects back off from 1s to 30s.
