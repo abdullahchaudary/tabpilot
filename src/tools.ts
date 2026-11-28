@@ -573,11 +573,16 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
         if (r.exceptionDetails) throw new Error(typeof r.exceptionDetails.exception?.value === "string" ? r.exceptionDetails.exception.value : r.exceptionDetails.exception?.description ?? "upload failed in the page");
         return r.result?.value;
       };
+      // Chrome takes any path without complaint and only fails when the page reads the file. Read a byte of each
+      // (all of it if it claims 0 bytes, which is what a missing one claims) to find out now; if one's missing, empty the input again so the page isn't left holding a broken file.
+      const CHECK = `async function () { const bad = []; for (const f of this.files) { try { await (f.size ? f.slice(0, 1) : f).arrayBuffer(); } catch { bad.push(f.name); } } if (bad.length) { this.value = ''; throw 'Not found on the machine the browser runs on: ' + bad.join(', ') + '. Check the path(s).'; } return this.files.length; }`;
       const putInto = async (input: { objectId?: string; backendNodeId?: number }) => {
         if (browserFiles?.length) {
           await pilot.cdp(s, "DOM.setFileInputFiles", { files: browserFiles, ...input }).catch((e) => {
             throw new Error(`Chrome couldn't attach those files (${e.message}). Check the paths exist on the browser's machine.`);
           });
+          const objectId = input.objectId ?? (await pilot.cdp(s, "DOM.resolveNode", { backendNodeId: input.backendNodeId })).object.objectId;
+          await callOn(objectId, CHECK);
           return;
         }
         await stageLocal();
@@ -597,7 +602,8 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
       // 3b. A button that opens the picker: catch the picker before it shows, and answer it ourselves.
       if (bridge.supports("fileChooser")) {
         await pilot.cdp(s, "Page.setInterceptFileChooserDialog", { enabled: true });
-        const wait = bridge.waitFor(tabId, (m, p) => (m === "Page.fileChooserOpened" ? p : undefined), 3000);
+        // A picker opens straight off the click, so its event follows the click's reply closely, even remote.
+        const wait = bridge.waitFor(tabId, (m, p) => (m === "Page.fileChooserOpened" ? p : undefined), 2000);
         wait.promise.catch(() => {});
         try {
           await pilot.batch(s, Pilot.mouseSteps(box.x, box.y));
@@ -625,7 +631,11 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
         // Get Chrome to load the files into a throwaway input, then drop those.
         const tmp = await pilot.cdp(s, "Runtime.evaluate", { expression: `(() => { const i = document.createElement('input'); i.type = 'file'; i.multiple = true; i.style.display = 'none'; document.documentElement.append(i); return i; })()` });
         await pilot.cdp(s, "DOM.setFileInputFiles", { files: browserFiles, objectId: tmp.result.objectId });
-        await callOn(tmp.result.objectId, `function () { window[${U}] = [...this.files]; this.remove(); }`);
+        try {
+          await callOn(tmp.result.objectId, CHECK);
+        } finally {
+          await callOn(tmp.result.objectId, `function () { window[${U}] = [...this.files]; this.remove(); }`);
+        }
       } else await stageLocal();
       const dropped = await callOn(
         handle,

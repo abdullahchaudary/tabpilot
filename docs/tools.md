@@ -269,6 +269,7 @@ the escape hatch. some fun ones:
 
 - **dialogs**: `alert`, `confirm`, `prompt` and `beforeunload` would freeze the page. tabpilot accepts them right away and logs them to the console. only on tabs a session is actually driving: tabs it let go of are yours again. if one pops up while you've paused it, it gets answered when you resume
 - **startup logs**: `tab_open` attaches before navigating, so nothing gets missed
+- **background tabs**: Chrome doesn't deliver clicks or keys to a page that loaded while its tab was in the background (clicks vanish, scrolls hang). so before any real input, tabpilot checks the tab is showing and brings it to the front if it isn't, same as `screenshot` does. if it can't (minimized window), the tool says so instead of pretending it clicked
 - **one round trip per action**: a click (find it, move, press, release) or a type (click in, select, type, read it back) goes to the browser as one batch. on a remote browser that's the difference between ~0.4s and ~1.5s a click
 - **lean events**: the extension only sends the daemon the bits of each network/console event it uses, not the stack traces and timing tables. a big page load used to push 1-2MB of events down the wire before "page loaded" could get through; now it's a fraction of that. huge request bodies stay in the browser and `network_detail` fetches them when asked
 - **one tab at a time**: when a session switches to another tab, it lets go of the old one (unless another session is still on it)

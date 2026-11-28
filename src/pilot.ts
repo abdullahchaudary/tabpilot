@@ -256,6 +256,8 @@ export function keySteps(combo: string): BatchStep[] {
 
 const IDLE_DETACH_MS = 15 * 60_000;
 
+const HIDDEN = "tp:tab-hidden";
+
 export type BatchStep = { method: string; params?: Record<string, unknown> } | { sleep: number };
 
 /** Mirror of the extension's resolver: {$ref: [i, ...path]} -> that value from step i's result. */
@@ -528,6 +530,28 @@ export class Pilot {
    * Extensions older than 0.3.0 don't have cdp.batch, so the same steps run one by one from here.
    */
   async batch(s: Session, steps: BatchStep[], timeoutMs = 60_000): Promise<any[]> {
+    // Chrome doesn't deliver mouse and key events to a page that loaded while its tab was in the background:
+    // clicks vanish, keys vanish, and a wheel event hangs waiting for an answer. So any batch with real input
+    // first checks the tab is showing (free when it is), and brings it to the front when it isn't.
+    if (!steps.some((st) => "method" in st && st.method.startsWith("Input.dispatch"))) return this.runBatch(s, steps, timeoutMs);
+    const shift = (v: any): any =>
+      Array.isArray(v) ? v.map(shift) : v && typeof v === "object" ? (Array.isArray(v.$ref) ? { $ref: [v.$ref[0] + 1, ...v.$ref.slice(1)] } : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shift(x)]))) : v;
+    const guarded = [Pilot.js(`(() => { if (document.visibilityState !== 'visible') throw ${JSON.stringify(HIDDEN)}; return 1; })()`), ...steps.map(shift)];
+    try {
+      return (await this.runBatch(s, guarded, timeoutMs)).slice(1);
+    } catch (e: any) {
+      if (e?.message !== HIDDEN) throw e;
+    }
+    await this.ensureVisible(s);
+    try {
+      return (await this.runBatch(s, guarded, timeoutMs)).slice(1);
+    } catch (e: any) {
+      if (e?.message !== HIDDEN) throw e;
+      throw new Error("The tab can't be shown (is the browser window minimized?), and Chrome doesn't deliver clicks or keys to a tab that isn't on screen. Ask the user to bring the window back.");
+    }
+  }
+
+  private async runBatch(s: Session, steps: BatchStep[], timeoutMs: number): Promise<any[]> {
     const tabId = await this.tab(s);
     let out: { results: any[]; stoppedAt?: number };
     if (this.bridge.supports("cdp.batch")) {

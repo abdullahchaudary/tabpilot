@@ -365,6 +365,11 @@ try {
   check("upload: browserFiles through the file picker", up === "a.txt:11:hello tower", `${textOf(r)} / ${up}`);
   r = await call(a, "upload", { selector: "#single", files: [A_TXT, A_TXT] });
   check("upload: two files into a single-file input is refused", r.isError && /one file/.test(textOf(r)), textOf(r));
+  r = await call(a, "upload", { selector: "#f", browserFiles: ["/nope/missing.txt"] });
+  const left = textOf(await call(a, "evaluate", { expression: "f.files.length" }));
+  check("upload: a browserFiles path that doesn't exist is an error, and the input is left empty", r.isError && /Not found/.test(textOf(r)) && left === "0", `${textOf(r)} / files=${left}`);
+  r = await call(a, "upload", { selector: "#drop", browserFiles: ["/nope/missing.txt"] });
+  check("upload: same for a drop zone", r.isError && /Not found/.test(textOf(r)), textOf(r));
   r = await call(a, "upload", { selector: "#f", files: ["/nope/missing.txt"] });
   check("upload: missing file is a clear error", r.isError && /no such file/.test(textOf(r)), textOf(r));
   await call(a, "navigate", { url: PAGE_URL });
@@ -373,6 +378,17 @@ try {
   r = await call(b, "snapshot");
   check("session B has no tab until it picks one", r.isError && textOf(r).includes("No tab selected"), textOf(r));
   r = await call(b, "tab_open", { url: PAGE_URL + "?b" });
+  // B's new tab is in front now, so A's tab is in the background. A page that loads there gets no mouse or
+  // key events from Chrome (a wheel even hangs) until the tab is shown. tabpilot has to bring it forward.
+  const aVis = textOf(await call(a, "evaluate", { expression: "document.visibilityState" }));
+  await call(a, "navigate", { url: PAGE_URL + "?bg" });
+  r = await call(a, "click", { selector: "#inc" });
+  const bgCount = textOf(await call(a, "evaluate", { expression: "n.textContent + '|' + document.visibilityState" }));
+  check(`a click on a tab that loaded in the background lands (it was ${aVis})`, bgCount === "1|visible", `${textOf(r)} / ${bgCount}`);
+  const bgT0 = Date.now();
+  r = await call(a, "scroll", { deltaY: 100 });
+  check("and a scroll there doesn't hang", !r.isError && Date.now() - bgT0 < 5000, `${Date.now() - bgT0}ms ${textOf(r)}`);
+  await call(a, "navigate", { url: PAGE_URL });
   r = await call(b, "tabs_list");
   const tl = textOf(r);
   check("tabs_list shows both sessions' tabs, ▸ marks mine", (tl.match(/Flight Deck Test/g) ?? []).length >= 2 && /▸ \d+ .*\?b/.test(tl), tl);

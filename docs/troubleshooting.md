@@ -120,3 +120,7 @@ then remove and reload the extension, and pair again.
 ## still stuck?
 
 open an issue with your OS, browser and version, `tabpilot --version`, and the relevant bit of `~/.tabpilot/daemon.log`. **don't paste your pairing code.**
+
+## my tab keeps jumping to the front
+
+that's on purpose. Chrome drops clicks and key presses on a page that loaded in a background tab, so when Claude needs to click or type there, tabpilot brings the tab forward first. reading the page (`snapshot`, `evaluate`, `console`, `network`) never does that. if two sessions work in tabs of the same window they'll take turns being in front; give them separate windows if that bugs you.
