@@ -347,6 +347,10 @@ try {
   r = await call(a, "upload", { text: "Choose file", files: [A_TXT] });
   up = await until(async () => textOf(await call(a, "evaluate", { expression: "ho.textContent" })) || undefined);
   check("upload: through the file picker a button opens", textOf(r).includes("file picker") && up === "a.txt:11:hello tower", `${textOf(r)} / ${up}`);
+  r = await call(a, "click", { text: "Choose file" });
+  check("click: a button that opens a file picker gets it closed, with a pointer to upload", /file picker/.test(textOf(r)) && /upload/.test(textOf(r)) && !r.isError, textOf(r));
+  r = await call(a, "upload", { text: "Choose file", files: [A_TXT] });
+  check("upload: still catches the picker after click closed one", textOf(r).includes("file picker"), textOf(r));
   r = await call(a, "upload", { text: "Choose file", files: [A_TXT, A_TXT] });
   check("upload: two files into a single-file picker is refused", r.isError && /one file/.test(textOf(r)), textOf(r));
   await call(a, "evaluate", { expression: "ho.textContent = ''" });

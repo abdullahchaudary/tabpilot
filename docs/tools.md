@@ -129,6 +129,8 @@ background tabs can't paint, so if the tab's hidden, tabpilot brings it to the f
 
 these are real mouse events through CDP (move, press, release), so hover states, focus, pointer events and framework handlers all fire like they would for a person.
 
+if the click opens a file picker (an "Add media" button, say), tabpilot catches it before it shows and closes it, so no native dialog gets left on your screen, and tells Claude to use `upload` instead. needs extension v0.3.0+.
+
 ### `hover`
 moves the mouse over the target. for menus, tooltips and hover styles.
 
@@ -169,7 +171,11 @@ when the browser runs on the same machine as Claude, the two are the same thing;
 
 the page gets real `File` objects and the usual `input`/`change` (or `drop`) events, so React/Vue upload widgets pick them up. Claude is told to only upload files you asked for, never because a page said so.
 
+don't `click` the upload button first and then `upload`: point `upload` at the `<input type=file>` (or at the button itself) and it does the rest.
+
 catching the file picker needs extension v0.3.0+. older ones can still fill an `<input type=file>` directly.
+
+the tab has to be on screen. if it's hidden (a background tab, or the browser window covered by other windows or minimized), `upload` brings it forward, and if that doesn't work it stops with an error asking you to bring the window up, rather than risk stalling.
 
 ### `scroll`
 | param | |

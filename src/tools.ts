@@ -377,13 +377,49 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
       // Find it and click it in one round trip; the short pause lets the page's handlers run before we answer.
       const raw = x !== undefined && y !== undefined;
       const at = (k: "x" | "y") => ({ $ref: [0, "result", "value", k] });
-      const steps: BatchStep[] = raw
-        ? [...Pilot.mouseSteps(x, y, opts), { sleep: 150 }]
-        : [pilot.locateStep(s, { ref, selector, text: byText }), ...Pilot.mouseSteps(at("x"), at("y"), opts), { sleep: 150 }];
-      const res = await pilot.batch(s, steps);
+      // A click can open the OS file picker (an upload button), which then sits on the user's screen and nothing
+      // here can close it. So catch pickers for the length of the click, inside the same batch (no extra round
+      // trips), after the locate step so a miss never leaves catching switched on.
+      const catchPicker = bridge.supports("fileChooser");
+      const intercept = (enabled: boolean): BatchStep => ({ method: "Page.setInterceptFileChooserDialog", params: { enabled } });
+      const mouse = Pilot.mouseSteps(raw ? x : at("x"), raw ? y : at("y"), opts);
+      const steps: BatchStep[] = [
+        ...(raw ? [] : [pilot.locateStep(s, { ref, selector, text: byText })]),
+        ...(catchPicker ? [intercept(true)] : []),
+        ...mouse,
+        { sleep: 150 },
+        ...(catchPicker ? [intercept(false)] : []),
+      ];
+      const tabId = await pilot.tab(s);
+      // The picker event is sent before the batch's reply on the same ordered channel, so it's in by the time the batch returns.
+      let opened: any;
+      const picker = catchPicker
+        ? bridge.waitFor(tabId, (m, p) => void (m === "Page.fileChooserOpened" && (opened ??= p)), 120_000)
+        : null;
+      picker?.promise.catch(() => {});
+      let res: any[];
+      try {
+        res = await pilot.batch(s, steps);
+      } catch (e) {
+        if (catchPicker) await pilot.cdp(s, "Page.setInterceptFileChooserDialog", { enabled: false }, 10_000).catch(() => {});
+        throw e;
+      } finally {
+        picker?.cancel();
+      }
       const box = raw ? null : res[0].result.value;
       const note = box?.covered ? `\n⚠ Something else is on top of it (${box.covered}), so the click landed there. A real user would hit the same thing.` : "";
-      return text(`Clicked ${ref ?? selector ?? (byText ? JSON.stringify(byText) : `(${Math.round(x!)}, ${Math.round(y!)})`)}.${note}`);
+      const what = ref ?? selector ?? (byText ? JSON.stringify(byText) : `(${Math.round(x!)}, ${Math.round(y!)})`);
+      if (opened) {
+        // Answer the caught picker with nothing, so the page isn't left waiting and the next one can open.
+        if (!opened.backendNodeId) {
+          return text(`Clicked ${what}. That asked for a file picker (the File System Access kind, not an <input>), which I kept from showing. tabpilot can't fill that kind.${note}`);
+        }
+        await pilot.cdp(s, "DOM.setFileInputFiles", { files: [], backendNodeId: opened.backendNodeId }, 10_000).catch(() => {});
+        return text(
+          `Clicked ${what}. That opened a file picker, which I closed before it showed. To attach files, call upload with this same target (or selector 'input[type=file]').${note}`,
+        );
+      }
+      return text(`Clicked ${what}.${note}`);
     },
   );
 
@@ -514,6 +550,10 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
         throw new Error("Tell me where to upload: the file input, the upload button, or the drop zone (ref, selector or text). Tip: selector 'input[type=file]' works on most pages.");
       }
       const tabId = await pilot.tab(s);
+      // Uploads have hung tabpilot's channel to a tab that wasn't on screen. Refuse those up front, clearly.
+      await pilot.requireVisible(s, "an upload");
+      // Every step gets its own short deadline, so one that stalls fails here, well inside the MCP call's own timeout.
+      const STEP_MS = 20_000;
       const T = 'Symbol.for("tabpilot.target")';
       const U = 'Symbol.for("tabpilot.upload")';
       const C = 'Symbol.for("tabpilot.chunks")';
@@ -534,7 +574,7 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
         pilot.locateStep(s, { ref, selector, text: byText }),
         Pilot.js(`(() => { const el = document[${T}]; const inp = el.matches('input[type=file]') ? el : el.control?.matches?.('input[type=file]') ? el.control : el.querySelector('input[type=file]'); document[${T}] = inp || el; return { input: !!inp, multiple: !!inp?.multiple, tag: el.tagName.toLowerCase() }; })()`),
         { method: "Runtime.evaluate", params: { expression: `document[${T}]` } },
-      ]);
+      ], STEP_MS);
       const box = found[0].result.value;
       const info = found[1].result.value as { input: boolean; multiple: boolean; tag: string };
       const handle: string = found[2].result.objectId;
@@ -543,9 +583,10 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
       // Page-side helpers. Files we send are rebuilt in the page from base64 (in 3-byte-aligned chunks).
       const stageLocal = async () => {
         const steps: BatchStep[] = [Pilot.js(`(window[${U}] = [], window[${C}] = [], 1)`)];
-        // ~2MB per round trip, with time to spare on a slow uplink (that's 4 min even at 70kbps).
+        // ~2MB per round trip. Budget 20s plus 40ms per KB (a 25KB/s uplink), so a full chunk gets ~100s:
+        // a stall fails inside the MCP call's own timeout instead of outliving it.
         const flush = async () => {
-          if (steps.length) await pilot.batch(s, steps.splice(0), 240_000);
+          if (steps.length) await pilot.batch(s, steps.splice(0), 20_000 + Math.ceil(pending / 25));
         };
         let pending = 0;
         for (const f of local) {
@@ -569,7 +610,7 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
       };
       const ASSIGN = `function () { const files = window[${U}]; if (!this.multiple && files.length > 1) throw 'That input takes one file, and you gave ' + files.length + '.'; const dt = new DataTransfer(); for (const f of files) dt.items.add(f); this.files = dt.files; this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); return [...this.files].map((f) => f.name); }`;
       const callOn = async (objectId: string, fn: string) => {
-        const r = await pilot.cdp(s, "Runtime.callFunctionOn", { objectId, functionDeclaration: fn, returnByValue: true, awaitPromise: true });
+        const r = await pilot.cdp(s, "Runtime.callFunctionOn", { objectId, functionDeclaration: fn, returnByValue: true, awaitPromise: true }, STEP_MS);
         if (r.exceptionDetails) throw new Error(typeof r.exceptionDetails.exception?.value === "string" ? r.exceptionDetails.exception.value : r.exceptionDetails.exception?.description ?? "upload failed in the page");
         return r.result?.value;
       };
@@ -578,15 +619,15 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
       const CHECK = `async function () { const bad = []; for (const f of this.files) { try { await (f.size ? f.slice(0, 1) : f).arrayBuffer(); } catch { bad.push(f.name); } } if (bad.length) { this.value = ''; throw 'Not found on the machine the browser runs on: ' + bad.join(', ') + '. Check the path(s).'; } return this.files.length; }`;
       const putInto = async (input: { objectId?: string; backendNodeId?: number }) => {
         if (browserFiles?.length) {
-          await pilot.cdp(s, "DOM.setFileInputFiles", { files: browserFiles, ...input }).catch((e) => {
+          await pilot.cdp(s, "DOM.setFileInputFiles", { files: browserFiles, ...input }, STEP_MS).catch((e) => {
             throw new Error(`Chrome couldn't attach those files (${e.message}). Check the paths exist on the browser's machine.`);
           });
-          const objectId = input.objectId ?? (await pilot.cdp(s, "DOM.resolveNode", { backendNodeId: input.backendNodeId })).object.objectId;
+          const objectId = input.objectId ?? (await pilot.cdp(s, "DOM.resolveNode", { backendNodeId: input.backendNodeId }, STEP_MS)).object.objectId;
           await callOn(objectId, CHECK);
           return;
         }
         await stageLocal();
-        const objectId = input.objectId ?? (await pilot.cdp(s, "DOM.resolveNode", { backendNodeId: input.backendNodeId })).object.objectId;
+        const objectId = input.objectId ?? (await pilot.cdp(s, "DOM.resolveNode", { backendNodeId: input.backendNodeId }, STEP_MS)).object.objectId;
         await callOn(objectId, ASSIGN);
       };
       const names = files?.length ? local.map((f) => `${f.name} (${fmtBytes(f.data.length)})`) : browserFiles!.map((p) => p.split(/[\\/]/).pop());
@@ -601,12 +642,12 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
 
       // 3b. A button that opens the picker: catch the picker before it shows, and answer it ourselves.
       if (bridge.supports("fileChooser")) {
-        await pilot.cdp(s, "Page.setInterceptFileChooserDialog", { enabled: true });
+        await pilot.cdp(s, "Page.setInterceptFileChooserDialog", { enabled: true }, STEP_MS);
         // A picker opens straight off the click, so its event follows the click's reply closely, even remote.
         const wait = bridge.waitFor(tabId, (m, p) => (m === "Page.fileChooserOpened" ? p : undefined), 2000);
         wait.promise.catch(() => {});
         try {
-          await pilot.batch(s, Pilot.mouseSteps(box.x, box.y));
+          await pilot.batch(s, Pilot.mouseSteps(box.x, box.y), STEP_MS);
           const ev: any = await wait.promise;
           if (ev !== "timeout") {
             if (!ev.backendNodeId) throw new Error("The page opened a file picker that isn't tied to an <input> (the File System Access API). tabpilot can't fill that one.");
@@ -615,22 +656,22 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
               await putInto({ backendNodeId: ev.backendNodeId });
             } catch (e) {
               // Answer the picker (with nothing) so it isn't left pending; Chrome won't open another until it is.
-              await pilot.cdp(s, "DOM.setFileInputFiles", { files: [], backendNodeId: ev.backendNodeId }).catch(() => {});
+              await pilot.cdp(s, "DOM.setFileInputFiles", { files: [], backendNodeId: ev.backendNodeId }, STEP_MS).catch(() => {});
               throw e;
             }
             return done("through the file picker");
           }
         } finally {
           wait.cancel();
-          await pilot.cdp(s, "Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {});
+          await pilot.cdp(s, "Page.setInterceptFileChooserDialog", { enabled: false }, STEP_MS).catch(() => {});
         }
       }
 
       // 3c. No input and no picker: treat it as a drop zone.
       if (browserFiles?.length) {
         // Get Chrome to load the files into a throwaway input, then drop those.
-        const tmp = await pilot.cdp(s, "Runtime.evaluate", { expression: `(() => { const i = document.createElement('input'); i.type = 'file'; i.multiple = true; i.style.display = 'none'; document.documentElement.append(i); return i; })()` });
-        await pilot.cdp(s, "DOM.setFileInputFiles", { files: browserFiles, objectId: tmp.result.objectId });
+        const tmp = await pilot.cdp(s, "Runtime.evaluate", { expression: `(() => { const i = document.createElement('input'); i.type = 'file'; i.multiple = true; i.style.display = 'none'; document.documentElement.append(i); return i; })()` }, STEP_MS);
+        await pilot.cdp(s, "DOM.setFileInputFiles", { files: browserFiles, objectId: tmp.result.objectId }, STEP_MS);
         try {
           await callOn(tmp.result.objectId, CHECK);
         } finally {

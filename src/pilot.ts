@@ -743,6 +743,24 @@ export class Pilot {
     await this.batch(s, Array.from({ length: times }, () => one).flat());
   }
 
+  /**
+   * Make sure the tab is on screen: bring it (and its window) forward if it isn't, and throw a clear error if it
+   * still isn't. A covered window counts as hidden too (Windows occlusion tracking), not just a background tab.
+   */
+  async requireVisible(s: Session, what: string) {
+    const vis = () => this.evaluate<string>(s, "document.visibilityState", 10_000);
+    if ((await vis()) === "visible") return;
+    await this.bridge.call("tabs.activate", { tabId: await this.tab(s) });
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      if ((await vis()) === "visible") return;
+    }
+    throw new Error(
+      `The tab isn't on screen (the browser window is minimized or covered by other windows), and ${what} can stall on a hidden tab. Ask the user to bring the browser window to the front, then try again.`,
+    );
+  }
+
   /** Background tabs can't paint, so screenshots of them hang. Bring the tab forward if it's hidden. */
   // Background tabs don't paint, and a freshly opened tab can report a 0x0 viewport for a beat
   // before Chrome lays it out. Bring it forward if needed, then wait (briefly) for a real size.
