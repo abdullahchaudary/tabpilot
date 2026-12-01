@@ -32,6 +32,11 @@ function normalizeUrl(url: string): string {
   return `http://${u}`;
 }
 
+// Chrome stops painting a page that isn't on screen, and pauses its animation frames. Sites that process media in
+// the page (X's "Preparing media", LinkedIn's document preview) wait on those, so they stall until it's shown.
+const HIDDEN_NOTE =
+  "⚠ This tab isn't on screen (background tab, or Chrome minimized/covered), so Chrome has paused its rendering. Clicks, typing and uploads still work, but anything the page itself processes or animates (video and PDF previews, \"Preparing media\", \"Your document is loading\") waits until the tab is visible. Nothing tabpilot can do from here; it needs the window up.";
+
 const HTTP_ERROR_NOTE = "the server answered with an HTTP error (4xx/5xx) and an empty page, so Chrome is showing its own error page. `network` has the status code.";
 
 const targetShape = {
@@ -279,6 +284,7 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
       const out = [
         `${snap.title || "(untitled)"} | ${snap.url}`,
         `scroll ${snap.scroll.y}/${Math.max(0, snap.scroll.height - snap.scroll.viewport)}px${snap.iframes ? ` | ${snap.iframes} iframe(s), not included` : ""}`,
+        ...(snap.hidden ? [HIDDEN_NOTE] : []),
         "",
         "Interactive elements:",
         ...(snap.elements.length ? snap.elements : ["(none)"]),
@@ -652,13 +658,21 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
         await callOn(objectId, ASSIGN);
       };
       const names = files?.length ? local.map((f) => `${f.name} (${fmtBytes(f.data.length)})`) : browserFiles!.map((p) => p.split(/[\\/]/).pop());
-      const done = (how: string) => text(`Attached ${count} file${count > 1 ? "s" : ""} ${how}: ${names.join(", ")}.\nNext: snapshot or screenshot to see how the page took it.`);
+      const done = async (how: string) => {
+        // Say up front if the page can't process what it just got (media previews stall in a hidden tab).
+        const hidden = await pilot.evaluate<boolean>(s, "document.visibilityState !== 'visible'", 5000).catch(() => false);
+        return text(
+          `Attached ${count} file${count > 1 ? "s" : ""} ${how}: ${names.join(", ")}.\n` +
+            (hidden ? `${HIDDEN_NOTE}\n` : "") +
+            "Next: snapshot to see how the page took it.",
+        );
+      };
 
       // 3a. A real file input: set it directly.
       if (info.input) {
         if (!info.multiple && count > 1) throw new Error(`That input takes one file, and you gave ${count}.`);
         await putInto({ objectId: handle });
-        return done("to the file input");
+        return await done("to the file input");
       }
 
       // 3b. A button that opens the picker: catch the picker before it shows, and answer it ourselves.
@@ -680,7 +694,7 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
               await pilot.cdp(s, "DOM.setFileInputFiles", { files: [], backendNodeId: ev.backendNodeId }, STEP_MS).catch(() => {});
               throw e;
             }
-            return done("through the file picker");
+            return await done("through the file picker");
           }
         } finally {
           wait.cancel();
@@ -703,7 +717,7 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
         handle,
         `function () { const dt = new DataTransfer(); for (const f of window[${U}]) dt.items.add(f); const r = this.getBoundingClientRect(); const at = { bubbles: true, cancelable: true, composed: true, dataTransfer: dt, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }; this.dispatchEvent(new DragEvent('dragenter', at)); this.dispatchEvent(new DragEvent('dragover', at)); return this.dispatchEvent(new DragEvent('drop', at)) === false; }`,
       );
-      if (dropped) return done(`by dropping them on the ${info.tag}`);
+      if (dropped) return await done(`by dropping them on the ${info.tag}`);
       throw new Error(
         bridge.supports("fileChooser")
           ? `Nothing took the files: that ${info.tag} isn't a file input, didn't open a file picker, and ignored a drop. Point me at the upload button, the drop zone, or input[type=file].`

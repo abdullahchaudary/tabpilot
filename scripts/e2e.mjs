@@ -367,12 +367,15 @@ try {
   await call(a, "navigate", { url: PAGE_URL + "upload" });
   r = await call(a, "upload", { selector: "#f", files: [A_TXT, BIG] });
   let up = await until(async () => textOf(await call(a, "evaluate", { expression: "fo.textContent" })) || undefined);
+  check("upload: no hidden-tab warning on a visible tab", !/isn't on screen/.test(textOf(r)), textOf(r));
   check("upload: files from here into an <input type=file> (multi-chunk)", up === "a.txt:11:hello tower,big.bin:1000000:1000000", `${textOf(r)} / ${up}`);
   // a window that can't be brought forward (minimized/covered): pretend with a page that always says hidden
   await call(a, "evaluate", { expression: "f.value = ''; fo.textContent = ''; Object.defineProperty(document, 'visibilityState', { get: () => 'hidden', configurable: true }); 1" });
   r = await call(a, "upload", { selector: "#f", files: [BIG] });
   up = await until(async () => textOf(await call(a, "evaluate", { expression: "fo.textContent" })) || undefined);
-  check("upload: goes ahead in a tab that says it's hidden", !r.isError && up === "big.bin:1000000:1000000", `${textOf(r)} / ${up}`);
+  check("upload: goes ahead in a tab that says it's hidden, and warns the page's own processing is paused", !r.isError && up === "big.bin:1000000:1000000" && /isn't on screen/.test(textOf(r)), `${textOf(r)} / ${up}`);
+  r = await call(a, "snapshot", { includeText: false });
+  check("snapshot: flags a hidden tab", /isn't on screen/.test(textOf(r)), textOf(r).slice(0, 300));
   r = await call(a, "click", { text: "Choose file" });
   check("click: goes ahead in a hidden tab when the input arrives", !r.isError && /file picker/.test(textOf(r)), textOf(r));
   await call(a, "navigate", { action: "reload" });

@@ -152,6 +152,7 @@ const SNAPSHOT_FN = function (opts: { maxElements: number; maxText: number; incl
     text,
     scroll: { y: Math.round(scrollY), height: document.documentElement.scrollHeight, viewport: innerHeight },
     iframes: document.querySelectorAll("iframe").length,
+    hidden: document.visibilityState !== "visible",
   };
 };
 
