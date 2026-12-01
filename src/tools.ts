@@ -13,7 +13,7 @@ const INSTRUCTIONS = `tabpilot gives you a real, visible browser (the user's own
 How to fly it:
 1. tab_open a URL (or tabs_list + tab_select to grab a tab the user already has open).
 2. snapshot to see the page: every interactive element gets a ref like e12.
-3. Act with click / type / press / select_option / hover / scroll, targeting by ref (best), CSS selector, or visible text.
+3. Act with click / type / press / select_option / hover / scroll, targeting by ref (best), CSS selector, or visible text. ("text" is always a target; what type types goes in "value".)
 4. After actions, check console and network for errors. That's the whole point of testing in a real browser.
 5. screenshot when layout or visuals matter; snapshot is cheaper for everything else.
 
@@ -43,7 +43,7 @@ const targetShape = {
 const MIME: Record<string, string> = {
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
   ".pdf": "application/pdf", ".txt": "text/plain", ".csv": "text/csv", ".json": "application/json", ".html": "text/html", ".xml": "application/xml",
-  ".zip": "application/zip", ".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg", ".wav": "audio/wav",
+  ".zip": "application/zip", ".mp4": "video/mp4", ".m4v": "video/x-m4v", ".mov": "video/quicktime", ".webm": "video/webm", ".mp3": "audio/mpeg", ".wav": "audio/wav",
   ".doc": "application/msword", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   ".xls": "application/vnd.ms-excel", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   ".ppt": "application/vnd.ms-powerpoint", ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -82,7 +82,14 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
     shape: Shape,
     handler: (args: z.infer<z.ZodObject<Shape>>) => Promise<CallToolResult>,
     annotations: { readOnlyHint?: boolean; destructiveHint?: boolean } = {},
-  ) => server.registerTool(name, { description, inputSchema: shape, annotations }, handler as any);
+  ) =>
+    server.registerTool(name, { description, inputSchema: shape, annotations }, (async (args: any) => {
+      s.inputNote = null;
+      const r = await handler(args);
+      // Input that had to go in as page JS (hidden window): say so, so the agent double-checks.
+      if (s.inputNote && !r.isError && r.content?.[0]?.type === "text") r.content[0] = { type: "text", text: `${r.content[0].text}\n${s.inputNote}` };
+      return r;
+    }) as any);
 
   // ---------------------------------------------------------------- cockpit
 
@@ -209,21 +216,27 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
     },
     async ({ url, action, timeoutMs = 20_000 }) => {
       let trigger: () => Promise<unknown>;
+      let plainNav: (() => Promise<CallToolResult>) | null = null;
       if (url) {
         const target = normalizeUrl(url);
         pilot.checkNavigable(target);
         pilot.checkAllowed(target);
         trigger = () => pilot.cdp(s, "Page.navigate", { url: target });
         // Tab is parked on a page we can't debug (the user went to chrome://settings, say)? Drive it off with a plain navigation.
-        const t = await bridge.call<any>("tabs.get", { tabId: await pilot.tab(s) });
-        if (/^(chrome|chrome-extension|chrome-untrusted|devtools|edge|brave|view-source|about):/i.test(t.url) && t.url !== "about:blank") {
+        // Same when another extension's frame got Chrome to stop letting us debug it.
+        const tabId = await pilot.tab(s);
+        const t = await bridge.call<any>("tabs.get", { tabId });
+        const plain = async () => {
           const res = await pilot.navigatePlain(s, target, timeoutMs);
           const w = await pilot.evaluate<{ url: string; title: string }>(s, "({url: location.href, title: document.title})").catch(() => null);
           if (w?.url.startsWith("chrome-error://")) {
             throw new Error("Chrome couldn't load the page and is showing its error page (unreachable, blocked, or a redirect that failed). `network` shows which request broke.");
           }
           return text(`${res === "timeout" ? `Still loading after ${timeoutMs}ms, but here's where we are` : "Loaded"}: ${w?.title ?? ""} (${w?.url ?? target})`);
-        }
+        };
+        if (pilot.blocked.has(tabId) || (/^(chrome|chrome-extension|chrome-untrusted|devtools|edge|brave|view-source|about):/i.test(t.url) && t.url !== "about:blank")) return plain();
+        // Chrome may only refuse us now (another extension's frame turned up since the last call). Then go around it.
+        plainNav = plain;
       } else if (action === "reload" || action === "hard-reload") {
         trigger = () => pilot.cdp(s, "Page.reload", { ignoreCache: action === "hard-reload" });
       } else if (action === "back" || action === "forward") {
@@ -234,7 +247,14 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
       } else {
         throw new Error("Give me a url or an action (back, forward, reload, hard-reload).");
       }
-      const result = await pilot.navigate(s, trigger, timeoutMs, { crossDocument: action === "reload" || action === "hard-reload" });
+      let result;
+      try {
+        result = await pilot.navigate(s, trigger, timeoutMs, { crossDocument: action === "reload" || action === "hard-reload" });
+      } catch (e) {
+        const tabId = await pilot.tab(s);
+        if (plainNav && pilot.blocked.has(tabId)) return plainNav();
+        throw e;
+      }
       const where = await pilot.evaluate<{ url: string; title: string }>(s, "({url: location.href, title: document.title})").catch(() => null);
       const how = result === "timeout" ? `Still loading after ${timeoutMs}ms, but here's where we are` : result === "same-document" ? "Moved (same page, no reload)" : "Loaded";
       if (where?.url.startsWith("chrome-error://") && result !== "http-error") {
@@ -550,8 +570,6 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
         throw new Error("Tell me where to upload: the file input, the upload button, or the drop zone (ref, selector or text). Tip: selector 'input[type=file]' works on most pages.");
       }
       const tabId = await pilot.tab(s);
-      // Uploads have hung tabpilot's channel to a tab that wasn't on screen. Refuse those up front, clearly.
-      await pilot.requireVisible(s, "an upload");
       // Every step gets its own short deadline, so one that stalls fails here, well inside the MCP call's own timeout.
       const STEP_MS = 20_000;
       const T = 'Symbol.for("tabpilot.target")';
@@ -583,18 +601,21 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
       // Page-side helpers. Files we send are rebuilt in the page from base64 (in 3-byte-aligned chunks).
       const stageLocal = async () => {
         const steps: BatchStep[] = [Pilot.js(`(window[${U}] = [], window[${C}] = [], 1)`)];
-        // ~2MB per round trip. Budget 20s plus 40ms per KB (a 25KB/s uplink), so a full chunk gets ~100s:
-        // a stall fails inside the MCP call's own timeout instead of outliving it.
+        // Small frames: one ~350KB+ websocket frame stalled for good over a remote link (an SSH tunnel), taking every
+        // later call with it, while ~260KB ones went through. So 144KB of file (192KB of base64) per round trip.
+        // Budget 20s plus 40ms per KB (a 25KB/s uplink), so a stall fails inside the MCP call's own timeout.
+        const CHUNK = 3 * 48 * 1024;
+        const FRAME = 160 * 1024;
         const flush = async () => {
           if (steps.length) await pilot.batch(s, steps.splice(0), 20_000 + Math.ceil(pending / 25));
         };
         let pending = 0;
         for (const f of local) {
-          for (let i = 0; i < f.data.length || i === 0; i += 3 * 256 * 1024) {
-            const b64 = f.data.subarray(i, i + 3 * 256 * 1024).toString("base64");
+          for (let i = 0; i < f.data.length || i === 0; i += CHUNK) {
+            const b64 = f.data.subarray(i, i + CHUNK).toString("base64");
             steps.push(Pilot.js(`(window[${C}].push(${JSON.stringify(b64)}), 1)`));
             pending += b64.length;
-            if (pending >= 2 * 1024 * 1024) {
+            if (pending >= FRAME) {
               await flush();
               pending = 0;
             }

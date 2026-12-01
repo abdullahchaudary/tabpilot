@@ -373,7 +373,11 @@ const handlers = {
       if (/already attached/i.test(msg)) {
         if (!attached.has(tabId)) throw new Error("Another extension is already debugging this tab. Turn it off for this tab, or pick another tab.");
       } else if (/cannot access|chrome:\/\/|chrome-extension:\/\//i.test(msg)) {
-        throw new Error("Chrome doesn't let extensions debug this page (chrome://, the Web Store, other extensions). Pick a regular web page.");
+        // On a normal web page this means another extension has a frame inside it (a password manager's or
+        // autofill's popup, Grammarly...). Chrome refuses to debug a page holding another extension's frame.
+        const url = (await chrome.tabs.get(tabId).catch(() => null))?.url ?? "";
+        if (/^(https?|file):/i.test(url)) throw new Error(`tabpilot:extension-frame ${msg}`);
+        throw new Error(`Chrome doesn't let extensions debug this page (chrome://, the Web Store, other extensions). Pick a regular web page. (Chrome said: ${msg})`);
       } else throw e;
     }
     attached.add(tabId);

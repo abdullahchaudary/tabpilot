@@ -111,7 +111,31 @@ const UPLOAD_PAGE = `<!doctype html><html><head><title>Upload Test</title></head
   drop.ondrop = (e) => { e.preventDefault(); show(e.dataTransfer.files, 'do'); };
 </script></body></html>`;
 
+const EXTFRAME_PAGE = `<!doctype html><html><head><title>Login</title></head><body><input id=pw type=password placeholder=Password><button id=fill>Fill</button></body></html>`;
+const otherExtDir = join(mkdtempSync(join(tmpdir(), "tabpilot-otherext-")), "ext");
+mkdirSync(otherExtDir);
+writeFileSync(join(otherExtDir, "manifest.json"), JSON.stringify({
+  manifest_version: 3, name: "fake password manager", version: "1.0",
+  content_scripts: [{ matches: ["http://127.0.0.1/*"], js: ["cs.js"] }],
+  web_accessible_resources: [{ resources: ["popup.html"], matches: ["<all_urls>"] }],
+}));
+writeFileSync(join(otherExtDir, "popup.html"), "<!doctype html><p>autofill</p>");
+writeFileSync(join(otherExtDir, "cs.js"), `if (location.pathname === "/extframe") document.addEventListener("click", (e) => { if (e.target.id !== "fill") return; const f = document.createElement("iframe"); f.src = chrome.runtime.getURL("popup.html"); document.body.append(f); });`);
+
+// A page that says it's hidden and swallows real (trusted) input, like a minimized window on Windows can.
+const DROPINPUT_PAGE = `<!doctype html><html><head><title>Hidden</title></head><body>
+<form id=fm onsubmit="event.preventDefault(); window.submitted = (window.submitted || 0) + 1"><input id=t><div id=ed contenteditable style="min-height:40px;border:1px solid"></div><button type=button id=b>B</button></form>
+<div style="height:3000px"></div>
+<script>
+  b.onclick = () => (window.clicks = (window.clicks || 0) + 1);
+  Object.defineProperty(document, 'visibilityState', { get: () => 'hidden', configurable: true });
+  for (const ty of ['pointerdown', 'mousedown', 'mouseup', 'click', 'mousemove', 'pointermove', 'keydown', 'keypress', 'keyup', 'beforeinput', 'input'])
+    addEventListener(ty, (e) => { if (e.isTrusted && !window[Symbol.for('tabpilot.synth')]) { e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+</script></body></html>`;
+
 const pageServer = createServer((req, res) => {
+  if (req.url === "/dropinput") return res.writeHead(200, { "content-type": "text/html" }).end(DROPINPUT_PAGE);
+  if (req.url === "/extframe") return res.writeHead(200, { "content-type": "text/html" }).end(EXTFRAME_PAGE);
   if (req.url === "/upload") return res.writeHead(200, { "content-type": "text/html" }).end(UPLOAD_PAGE);
   if (req.url === "/api/data") return res.writeHead(200, { "content-type": "application/json" }).end('{"ok":true,"altitude":35000}');
   if (req.url === "/api/missing") return res.writeHead(404, { "content-type": "text/plain" }).end("nope");
@@ -164,8 +188,8 @@ try {
       "--disable-gpu",
       `--user-data-dir=${profile}`,
       `--remote-debugging-port=${CDP_PORT}`,
-      `--disable-extensions-except=${extDir}`,
-      `--load-extension=${extDir}`,
+      `--disable-extensions-except=${extDir},${otherExtDir}`,
+      `--load-extension=${extDir},${otherExtDir}`,
       "--window-size=1280,900",
       "about:blank",
     ],
@@ -344,6 +368,41 @@ try {
   r = await call(a, "upload", { selector: "#f", files: [A_TXT, BIG] });
   let up = await until(async () => textOf(await call(a, "evaluate", { expression: "fo.textContent" })) || undefined);
   check("upload: files from here into an <input type=file> (multi-chunk)", up === "a.txt:11:hello tower,big.bin:1000000:1000000", `${textOf(r)} / ${up}`);
+  // a window that can't be brought forward (minimized/covered): pretend with a page that always says hidden
+  await call(a, "evaluate", { expression: "f.value = ''; fo.textContent = ''; Object.defineProperty(document, 'visibilityState', { get: () => 'hidden', configurable: true }); 1" });
+  r = await call(a, "upload", { selector: "#f", files: [BIG] });
+  up = await until(async () => textOf(await call(a, "evaluate", { expression: "fo.textContent" })) || undefined);
+  check("upload: goes ahead in a tab that says it's hidden", !r.isError && up === "big.bin:1000000:1000000", `${textOf(r)} / ${up}`);
+  r = await call(a, "click", { text: "Choose file" });
+  check("click: goes ahead in a hidden tab when the input arrives", !r.isError && /file picker/.test(textOf(r)), textOf(r));
+  await call(a, "navigate", { action: "reload" });
+  // big files: a PDF and a ~25MB video, in many small frames
+  writeFileSync(join(upDir, "deck.pdf"), Buffer.concat([Buffer.from("%PDF-1.7\n"), Buffer.alloc(1_500_000, 1)]));
+  writeFileSync(join(upDir, "clip.mp4"), Buffer.alloc(25_000_000, 9));
+  r = await call(a, "upload", { selector: "#f", files: [join(upDir, "deck.pdf"), join(upDir, "clip.mp4")] });
+  up = await until(async () => textOf(await call(a, "evaluate", { expression: "fo.textContent" })) || undefined, 30_000);
+  const types = textOf(await call(a, "evaluate", { expression: "[...f.files].map((x) => x.type).join(',')" }));
+  check("upload: a PDF and a 25MB video from here", up === "deck.pdf:1500009:1500009,clip.mp4:25000000:25000000" && types === "application/pdf,video/mp4", `${textOf(r)} / ${up} / ${types}`);
+  await call(a, "navigate", { action: "reload" });
+
+  // a hidden window that drops real input: click, type and keys still work, done as page JS, and say so
+  await call(a, "navigate", { url: PAGE_URL + "dropinput" });
+  r = await call(a, "click", { selector: "#b" });
+  let n = textOf(await call(a, "evaluate", { expression: "window.clicks" }));
+  check("hidden window: a click that Chrome drops gets done in the page", !r.isError && n === "1" && /JavaScript events/.test(textOf(r)), `${textOf(r)} / clicks=${n}`);
+  r = await call(a, "type", { selector: "#t", value: "hello hidden" });
+  n = textOf(await call(a, "evaluate", { expression: "t.value" }));
+  check("hidden window: typing into an input", !r.isError && n === "hello hidden", `${textOf(r)} / ${n}`);
+  r = await call(a, "type", { selector: "#ed", value: "rich text" });
+  n = textOf(await call(a, "evaluate", { expression: "ed.innerText.trim()" }));
+  check("hidden window: typing into a contenteditable editor", !r.isError && n === "rich text", `${textOf(r)} / ${n}`);
+  r = await call(a, "type", { selector: "#t", value: "go", submit: true });
+  n = textOf(await call(a, "evaluate", { expression: "window.submitted" }));
+  check("hidden window: Enter submits the form", !r.isError && n === "1", `${textOf(r)} / submitted=${n}`);
+  r = await call(a, "scroll", { deltaY: 400 });
+  n = textOf(await call(a, "evaluate", { expression: "scrollY" }));
+  check("hidden window: scroll works instead of hanging", !r.isError && Number(n) > 0, `${textOf(r)} / scrollY=${n}`);
+  await call(a, "navigate", { url: PAGE_URL + "upload" });
   r = await call(a, "upload", { text: "Choose file", files: [A_TXT] });
   up = await until(async () => textOf(await call(a, "evaluate", { expression: "ho.textContent" })) || undefined);
   check("upload: through the file picker a button opens", textOf(r).includes("file picker") && up === "a.txt:11:hello tower", `${textOf(r)} / ${up}`);
@@ -377,6 +436,25 @@ try {
   r = await call(a, "upload", { selector: "#f", files: ["/nope/missing.txt"] });
   check("upload: missing file is a clear error", r.isError && /no such file/.test(textOf(r)), textOf(r));
   await call(a, "navigate", { url: PAGE_URL });
+
+  // another extension's frame in the page (a password manager's popup): Chrome drops the debugger and won't re-attach
+  await call(a, "navigate", { url: PAGE_URL + "extframe" });
+  r = await call(a, "click", { selector: "#fill" });
+  // The frame can land while the click is still finishing; then the click itself says so.
+  const clickSaw = r.isError ? r : null;
+  check("a click that brings in another extension's frame either lands or says what happened", !r.isError || /so a click may have landed/.test(textOf(r)), textOf(r));
+  r = (clickSaw && !/attached again/.test(textOf(clickSaw)) ? clickSaw : null) ?? (await until(async () => {
+    const x = await call(a, "snapshot");
+    return x.isError ? x : undefined;
+  }));
+  check(
+    "another extension's frame gets a clear error, with the reason and Chrome's own words",
+    !!r && /another extension has put a frame/.test(textOf(r)) && /Chrome said:/.test(textOf(r)) && /reason:/.test(textOf(r)),
+    textOf(r ?? { content: [] }),
+  );
+  await call(a, "navigate", { url: PAGE_URL });
+  r = await call(a, "snapshot");
+  check("and the tab is drivable again once the page is gone", !r.isError, textOf(r).slice(0, 200));
 
   // 6. a second session gets its own tab, and sees the first one's in tabs_list
   r = await call(b, "snapshot");

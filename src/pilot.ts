@@ -16,6 +16,8 @@ export class Session {
   groupId: number | null = null;
   /** Did we already try to recover tabId from the browser's tab groups? */
   recovered = false;
+  /** Something the current tool call should tell the agent (e.g. input went in as page JS). Tools append it. */
+  inputNote: string | null = null;
   /** Closed by the daemon for being idle, not by the client. The client may come back for its tab. */
   expired = false;
   readonly color: string;
@@ -274,6 +276,103 @@ function resolveRefs(v: any, results: any[]): any {
 }
 
 /** The page's own words for a thrown error. Page code that throws a plain string gets exactly that string. */
+/**
+ * One CDP Input.* command, done as DOM events and editing commands in the page (runs IN THE PAGE). Used when the
+ * window is minimized or covered and Chrome won't deliver real input. execCommand edits are trusted and go through
+ * the editor's beforeinput handling, so rich editors (X, LinkedIn) take typed text.
+ */
+const SYNTH_FN = function (method: string, p: any) {
+  const FLAG = Symbol.for("tabpilot.synth");
+  (window as any)[FLAG] = true;
+  try {
+    const mods = p.modifiers ?? 0;
+    const m = { altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
+    const active = (): any => {
+      let el: any = document.activeElement;
+      while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+      return el ?? document.body;
+    };
+    const insert = (text: string) => {
+      const el = active();
+      if (document.execCommand("insertText", false, text)) return;
+      if (el && "value" in el) {
+        const proto = Object.getPrototypeOf(el);
+        const set = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        const start = el.selectionStart ?? el.value.length;
+        const end = el.selectionEnd ?? el.value.length;
+        const v = el.value.slice(0, start) + text + el.value.slice(end);
+        set ? set.call(el, v) : (el.value = v);
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      }
+    };
+    if (method === "Input.insertText") return insert(p.text), 1;
+    if (method === "Input.dispatchMouseEvent") {
+      const target: any = document.elementFromPoint(p.x, p.y) ?? document.body;
+      const button = { left: 0, middle: 1, right: 2 }[p.button as string] ?? 0;
+      const at = { bubbles: true, cancelable: true, composed: true, view: window, clientX: p.x, clientY: p.y, button, detail: p.clickCount ?? 1, ...m };
+      const ptr = { ...at, pointerId: 1, pointerType: "mouse", isPrimary: true };
+      if (p.type === "mouseWheel") {
+        let el: any = target;
+        while (el && el !== document.documentElement) {
+          const cs = getComputedStyle(el);
+          if (/(auto|scroll|overlay)/.test(cs.overflowY + cs.overflowX) && (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth)) break;
+          el = el.parentElement;
+        }
+        (el && el !== document.documentElement ? el : (document.scrollingElement ?? document.documentElement)).scrollBy(p.deltaX ?? 0, p.deltaY ?? 0);
+        target.dispatchEvent(new WheelEvent("wheel", { ...at, deltaX: p.deltaX ?? 0, deltaY: p.deltaY ?? 0 }));
+        return 1;
+      }
+      if (p.type === "mouseMoved") {
+        target.dispatchEvent(new PointerEvent("pointerover", ptr));
+        target.dispatchEvent(new PointerEvent("pointermove", ptr));
+        target.dispatchEvent(new MouseEvent("mouseover", at));
+        target.dispatchEvent(new MouseEvent("mousemove", at));
+        return 1;
+      }
+      if (p.type === "mousePressed") {
+        target.dispatchEvent(new PointerEvent("pointerdown", { ...ptr, buttons: 1 }));
+        if (target.dispatchEvent(new MouseEvent("mousedown", { ...at, buttons: 1 }))) {
+          const f = target.closest?.('input, textarea, select, button, a[href], [contenteditable=""], [contenteditable="true"], [tabindex]');
+          (f ?? target).focus?.({ preventScroll: true });
+        }
+        return 1;
+      }
+      if (p.type === "mouseReleased") {
+        target.dispatchEvent(new PointerEvent("pointerup", ptr));
+        target.dispatchEvent(new MouseEvent("mouseup", at));
+        if (button === 2) target.dispatchEvent(new MouseEvent("contextmenu", at));
+        else if ((p.clickCount ?? 1) === 2) target.dispatchEvent(new MouseEvent("dblclick", at));
+        else if (typeof target.click === "function" && button === 0 && !mods) target.click();
+        else target.dispatchEvent(new MouseEvent("click", at));
+        return 1;
+      }
+      return 1;
+    }
+    if (method === "Input.dispatchKeyEvent") {
+      const el = active();
+      const init = { bubbles: true, cancelable: true, composed: true, key: p.key, code: p.code, keyCode: p.windowsVirtualKeyCode, which: p.windowsVirtualKeyCode, ...m };
+      if (p.type === "keyUp") return el.dispatchEvent(new KeyboardEvent("keyup", init)), 1;
+      if (p.type === "char") return 1;
+      if (!el.dispatchEvent(new KeyboardEvent("keydown", init))) return 1; // the page handled it
+      // What the browser would do by default.
+      if ((m.ctrlKey || m.metaKey) && /^a$/i.test(p.key)) return document.execCommand("selectAll"), 1;
+      if (p.key === "Backspace") return document.execCommand("delete"), 1;
+      if (p.key === "Delete") return document.execCommand("forwardDelete"), 1;
+      if (p.key === "Enter") {
+        if (el.isContentEditable || el.tagName === "TEXTAREA") return document.execCommand(m.shiftKey ? "insertLineBreak" : "insertParagraph"), 1;
+        if (el.form && el.tagName === "INPUT") return el.form.requestSubmit(), 1;
+        if (el.tagName === "BUTTON" || el.tagName === "A") return el.click(), 1;
+        return 1;
+      }
+      if (p.text) insert(p.text);
+      return 1;
+    }
+    return 1;
+  } finally {
+    delete (window as any)[FLAG];
+  }
+};
+
 function exceptionMessage(d: any): string {
   if (typeof d?.exception?.value === "string") return d.exception.value;
   return d?.exception?.description ?? d?.text ?? "evaluation failed";
@@ -293,6 +392,10 @@ export class Pilot {
   /** Tabs the user took back. The extension enforces this too; we keep a copy for clear error messages. */
   private released = new Set<number>();
   readonly sessions = new Map<string, Session>();
+  /** Why and when Chrome last let go of each tab, so a failed re-attach can say what happened. */
+  readonly lastDetach = new Map<number, { reason: string; at: number }>();
+  /** Tabs Chrome stopped letting us debug because another extension's frame is in the page. navigate drives these off without CDP. */
+  readonly blocked = new Set<number>();
   /** Dialogs we couldn't answer yet (the user had paused us). Answered on resume. */
   private pendingDialogs = new Map<number, any>();
   /** client key -> the tab it was driving, so a daemon restart picks up the right tab (not just any tab in its group). */
@@ -304,6 +407,7 @@ export class Pilot {
   ) {
     bridge.on("detached", (tabId: number, reason: string) => {
       this.attachments.delete(tabId);
+      this.lastDetach.set(tabId, { reason, at: Date.now() });
       if (reason === "canceled_by_user" || reason === "released_by_user") {
         this.released.add(tabId);
         this.bridge.recorder(tabId).pushConsole({ ts: Date.now(), level: "tabpilot", text: "the user took the controls back for this tab" });
@@ -461,7 +565,16 @@ export class Pilot {
       let pending = this.attaching.get(tabId);
       if (!pending) {
         pending = (async () => {
-          await this.bridge.call("debugger.attach", { tabId, force });
+          const attachOnce = () => this.bridge.call("debugger.attach", { tabId, force });
+          await attachOnce()
+            .catch(async (e) => {
+              // Chrome can still count a debugger we just let go of (a blocked tab, say) as attached, and the extension
+              // then blames "another extension". Let go once more and retry: a detach can't touch another extension's debugger.
+              if (!/already debugging/i.test(String(e?.message))) throw e;
+              await this.bridge.call("debugger.detach", { tabId }).catch(() => {});
+              return attachOnce();
+            })
+            .catch((e) => this.explainAttachFailure(tabId, e));
           const send = (method: string, params = {}) => this.bridge.call("cdp", { tabId, method, params });
           await Promise.all([
             send("Page.enable"),
@@ -471,6 +584,7 @@ export class Pilot {
             send("Network.enable"),
           ]);
           this.attachments.set(tabId, new Set());
+          this.blocked.delete(tabId);
         })().finally(() => this.attaching.delete(tabId));
         this.attaching.set(tabId, pending);
       }
@@ -478,6 +592,35 @@ export class Pilot {
     }
     this.attachments.get(tabId)?.add(s.id);
     this.lastUsed.set(tabId, Date.now());
+  }
+
+  /**
+   * Chrome refuses to debug a page that holds another extension's frame, and drops the debugger the moment one
+   * shows up (password managers and autofill do it when a field gets focus). Its error just says it "cannot access
+   * a chrome-extension:// URL", which extensions before 0.3.2 turned into a generic "can't debug this page".
+   */
+  private async explainAttachFailure(tabId: number, e: any, prefix = ""): Promise<never> {
+    const msg = String(e?.message ?? e);
+    if (/another extension has put a frame/.test(msg)) throw prefix ? new Error(prefix + msg) : e; // explained already
+    const raw = msg.match(/^tabpilot:extension-frame (.*)$/s)?.[1];
+    if (raw === undefined && !/debug this page|chrome-extension:\/\//i.test(msg)) throw e;
+    const url: string = raw !== undefined ? "" : ((await this.bridge.call<any>("tabs.get", { tabId }).catch(() => null))?.url ?? "");
+    if (raw === undefined && !/^(https?|file):/i.test(url)) throw e;
+    // Chrome often stays attached but refuses every command. Let go, so the next attach (after navigate) starts clean.
+    this.blocked.add(tabId);
+    this.attachments.delete(tabId);
+    await this.bridge.call("debugger.detach", { tabId }).catch(() => {});
+    const d = this.lastDetach.get(tabId);
+    const detach = d ? ` Chrome last let go of this tab ${Math.round((Date.now() - d.at) / 1000)}s ago (reason: ${d.reason}).` : "";
+    throw new Error(
+      prefix +
+      "Chrome won't let tabpilot debug this tab right now: another extension has put a frame inside the page " +
+        "(usually a password manager or autofill popup, Grammarly, or a translator; they tend to appear when the tab is focused or a form field gets used), " +
+        "and Chrome blocks debugging any page holding another extension's frame." +
+        detach +
+        " navigate (to any URL, even this one) gets the tab back once that frame is gone. For good: ask the user to set that extension's site access to \"On click\" for this site (right-click its toolbar icon), or to run tabpilot in a Chrome profile without it." +
+        ` (Chrome said: ${raw ?? msg})`,
+    );
   }
 
   /** The session's current tab. After a reconnect, finds it again via the session's tab group. */
@@ -514,6 +657,7 @@ export class Pilot {
     try {
       return await this.bridge.call<T>("cdp", { tabId, method, params }, timeoutMs);
     } catch (e: any) {
+      if (/chrome-extension:\/\//i.test(String(e?.message))) await this.explainAttachFailure(tabId, e);
       // We thought we were attached but the browser disagrees (the user just released it, or Chrome
       // detached on its own). Forget the attachment and try once more; attach() reports a release properly.
       if (!/not attached/i.test(String(e?.message))) throw e;
@@ -547,8 +691,53 @@ export class Pilot {
       return (await this.runBatch(s, guarded, timeoutMs)).slice(1);
     } catch (e: any) {
       if (e?.message !== HIDDEN) throw e;
-      throw new Error("The tab can't be shown (is the browser window minimized?), and Chrome doesn't deliver clicks or keys to a tab that isn't on screen. Ask the user to bring the window back.");
     }
+    // Still hidden: the window is minimized or covered. Chrome usually still delivers input to a page that has been
+    // on screen before; it's a page that *loaded* in the background that loses it. So go ahead, and watch the page to
+    // be sure the input arrived instead of reporting a click that never happened. Wheel events hang there, though.
+    // Wheel input hangs there, so scrolling goes straight to the page-JS version.
+    const SYNTH_NOTE =
+      "(The browser window is minimized or covered and Chrome didn't pass real input through, so I did it in the page with JavaScript events instead. Most sites take that fine; snapshot to confirm it did what you wanted.)";
+    if (steps.some((st) => "method" in st && st.params?.type === "mouseWheel")) {
+      const r = await this.runSynthetic(s, steps);
+      s.inputNote = SYNTH_NOTE;
+      return r;
+    }
+    const K = 'Symbol.for("tabpilot.inputSeen")';
+    const watch = Pilot.js(
+      `(() => { const w = { n: 0, types: ['pointerdown', 'mousedown', 'mousemove', 'keydown', 'beforeinput', 'input'] }; w.fn = (e) => { if (e.isTrusted && !window[Symbol.for('tabpilot.synth')]) w.n++; }; for (const t of w.types) addEventListener(t, w.fn, true); window[${K}] = w; return 1; })()`,
+    );
+    // -1: a different document by now (the input navigated the page), so it arrived.
+    const seen = Pilot.js(`(() => { const w = window[${K}]; if (!w) return -1; for (const t of w.types) removeEventListener(t, w.fn, true); delete window[${K}]; return w.n; })()`);
+    const res = await this.runBatch(s, [watch, ...steps.map(shift), seen], Math.min(timeoutMs, 30_000));
+    if (res[res.length - 1]?.result?.value !== 0) return res.slice(1, -1);
+    // Nothing arrived, so nothing happened: safe to run the same steps again with the input done as page JS.
+    const r = await this.runSynthetic(s, steps);
+    s.inputNote = SYNTH_NOTE;
+    return r;
+  }
+
+  /**
+   * Run batch steps one by one, doing each Input.* step as DOM events and editing commands in the page. For a window
+   * Chrome won't deliver real input to (minimized or covered). Slower (a round trip per step), so only then.
+   */
+  private async runSynthetic(s: Session, steps: BatchStep[]): Promise<any[]> {
+    const results: any[] = [];
+    for (const st of steps) {
+      if ("sleep" in st) {
+        await new Promise((r) => setTimeout(r, st.sleep));
+        results.push(null);
+        continue;
+      }
+      const params = resolveRefs(st.params ?? {}, results);
+      const isInput = st.method.startsWith("Input.");
+      const r = isInput
+        ? await this.cdp(s, "Runtime.evaluate", { expression: `(${SYNTH_FN.toString()})(${JSON.stringify(st.method)}, ${JSON.stringify(params)})`, returnByValue: true, awaitPromise: true, userGesture: true }, 20_000)
+        : await this.cdp(s, st.method, params, 20_000);
+      if (r?.exceptionDetails) throw new Error(exceptionMessage(r.exceptionDetails));
+      results.push(isInput ? {} : r);
+    }
+    return results;
   }
 
   private async runBatch(s: Session, steps: BatchStep[], timeoutMs: number): Promise<any[]> {
@@ -562,8 +751,20 @@ export class Pilot {
       try {
         out = await send();
       } catch (e: any) {
+        const m = String(e?.message);
+        const ran = m.match(/partway: (\d+) of (\d+) steps/);
+        if (/chrome-extension:\/\//i.test(m)) await this.explainAttachFailure(tabId, e, ran ? `The first ${ran[1]} of ${ran[2]} steps ran (so a click may have landed). Then: ` : "");
+        if (ran && /not attached|detached/i.test(m)) {
+          // Chrome let go in the middle. Find out why; an extension's frame gets the full story.
+          this.attachments.delete(tabId);
+          const why = `The first ${ran[1]} of ${ran[2]} steps ran (so a click may have landed). Then: `;
+          await this.attach(s, tabId).catch((e2) => this.explainAttachFailure(tabId, e2, why));
+          // Chrome can take us back and still refuse every command. Ask it something cheap to be sure.
+          await this.bridge.call("cdp", { tabId, method: "Runtime.evaluate", params: { expression: "1" } }, 10_000).catch((e2) => this.explainAttachFailure(tabId, e2, why));
+          throw new Error(`Chrome let go of the tab after ${ran[1]} of ${ran[2]} steps (so a click may have landed). It's attached again now; snapshot to see where things stand.`);
+        }
         // Retry only if nothing ran yet. Replaying a half-done batch would click or type twice.
-        if (!/not attached/i.test(String(e?.message)) || /partway:/.test(String(e?.message))) throw e;
+        if (!/not attached/i.test(m) || ran) throw e;
         this.attachments.delete(tabId);
         await this.attach(s, tabId);
         out = await send();
@@ -720,12 +921,14 @@ export class Pilot {
     await this.bridge.call("tabs.navigate", { tabId, url });
     const deadline = Date.now() + timeoutMs;
     let t: any;
+    let reloaded = false;
     do {
       await new Promise((r) => setTimeout(r, 250));
       t = await this.bridge.call<any>("tabs.get", { tabId });
-      // Don't take the old page's "complete" for the new one.
-    } while ((t.status !== "complete" || t.url === before.url) && Date.now() < deadline);
-    const landed = t.status === "complete" && t.url !== before.url;
+      if (t.status !== "complete") reloaded = true;
+      // Don't take the old page's "complete" for the new one (same URL counts once it has been through loading).
+    } while ((t.status !== "complete" || (t.url === before.url && !reloaded)) && Date.now() < deadline);
+    const landed = t.status === "complete" && (t.url !== before.url || reloaded);
     if (!landed && /^(chrome|chrome-extension|chrome-untrusted|devtools|edge|brave|view-source|about):/i.test(t.url) && t.url !== "about:blank") {
       throw new Error(`The page didn't load within ${timeoutMs}ms, and the tab is still on ${t.url}, which Chrome won't let extensions drive.`);
     }
@@ -741,24 +944,6 @@ export class Pilot {
   async press(s: Session, combo: string, times = 1) {
     const one = keySteps(combo);
     await this.batch(s, Array.from({ length: times }, () => one).flat());
-  }
-
-  /**
-   * Make sure the tab is on screen: bring it (and its window) forward if it isn't, and throw a clear error if it
-   * still isn't. A covered window counts as hidden too (Windows occlusion tracking), not just a background tab.
-   */
-  async requireVisible(s: Session, what: string) {
-    const vis = () => this.evaluate<string>(s, "document.visibilityState", 10_000);
-    if ((await vis()) === "visible") return;
-    await this.bridge.call("tabs.activate", { tabId: await this.tab(s) });
-    const deadline = Date.now() + 2000;
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 150));
-      if ((await vis()) === "visible") return;
-    }
-    throw new Error(
-      `The tab isn't on screen (the browser window is minimized or covered by other windows), and ${what} can stall on a hidden tab. Ask the user to bring the browser window to the front, then try again.`,
-    );
   }
 
   /** Background tabs can't paint, so screenshots of them hang. Bring the tab forward if it's hidden. */

@@ -388,20 +388,25 @@ export class Bridge extends EventEmitter {
         resolve("timeout");
       };
       // The tab closing or the debugger letting go means the event is never coming. Say why, right away.
-      const onTabGone = (t: number, reason?: string) => {
+      const onTabGone = (t: number, reason?: string, closed = false) => {
         if (t !== tabId) return;
         cancel();
-        reject(
-          new Error(
-            reason === undefined || reason === "target_closed"
-              ? "The tab was closed while I was waiting on it."
-              : reason === "canceled_by_user" || reason === "released_by_user"
-                ? `The user took back tab ${tabId} while I was waiting on it.`
-                : "Chrome let go of the tab while I was waiting (it may have gone to a page extensions can't drive, like chrome://).",
-          ),
+        if (reason === "canceled_by_user" || reason === "released_by_user") return reject(new Error(`The user took back tab ${tabId} while I was waiting on it.`));
+        if (closed) return reject(new Error("The tab was closed while I was waiting on it."));
+        // Chrome says "target_closed" for more than a closed tab: also when the page picks up another extension's
+        // frame, or goes somewhere extensions can't debug. Look before calling it closed.
+        this.call<any>("tabs.get", { tabId }, 5000).then(
+          (tab) =>
+            reject(
+              new Error(
+                `Chrome let go of the tab while I was waiting (reason: ${reason ?? "unknown"}; the tab is still open, on ${tab?.url || "an unknown page"}). ` +
+                  "On a normal web page that's usually another extension (a password manager or autofill popup) putting a frame in the page. The next call says more.",
+              ),
+            ),
+          () => reject(new Error("The tab was closed while I was waiting on it.")),
         );
       };
-      const onClosed = (t: number) => onTabGone(t);
+      const onClosed = (t: number) => onTabGone(t, undefined, true);
       const timer = setTimeout(onGone, timeoutMs);
       cancel = () => {
         clearTimeout(timer);

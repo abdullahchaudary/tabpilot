@@ -67,6 +67,12 @@ some other extension (screenshot tools, other automation stuff) is attached with
 
 `chrome://` pages, the Chrome Web Store, and other extensions' pages are off-limits to every extension. that's Chrome's rule. use a regular web page.
 
+## "another extension has put a frame inside the page"
+
+Chrome also refuses to debug a normal page while it holds a frame belonging to *another* extension, and lets go of the tab the moment one appears. password managers (1Password, Bitwarden, LastPass...), autofill, Grammarly and translators do this, usually when the tab gets focus or a form field gets clicked. so it shows up on login and form pages, and often not in a background tab.
+
+fix it by setting that extension's site access to **On click** for the site (right-click its toolbar icon → "This can read and change site data"), or give tabpilot its own Chrome profile without those extensions. then reload the page.
+
 ## "The user took back tab N"
 
 you hit Cancel on Chrome's debugging bar, or **release** in the popup. that's the "hands off" signal, so tabpilot won't reattach on its own. tell Claude it's okay and it'll call `tab_select` with `force: true`.
