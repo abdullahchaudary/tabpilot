@@ -129,4 +129,4 @@ open an issue with your OS, browser and version, `tabpilot --version`, and the r
 
 ## my tab keeps jumping to the front
 
-that's on purpose. Chrome drops clicks and key presses on a page that loaded in a background tab, so when Claude needs to click or type there, tabpilot brings the tab forward first. reading the page (`snapshot`, `evaluate`, `console`, `network`) never does that. if two sessions work in tabs of the same window they'll take turns being in front; give them separate windows if that bugs you.
+only `screenshot` does that now: a tab that isn't on screen can't paint, so there's nothing to capture. clicking, typing, scrolling and uploads leave your windows alone and work with Chrome minimized (see "background tabs and minimized Chrome" in tools.md). if screenshots popping Chrome up bugs you, ask Claude to use `snapshot` instead.

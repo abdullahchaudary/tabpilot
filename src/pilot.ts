@@ -674,9 +674,10 @@ export class Pilot {
    * Extensions older than 0.3.0 don't have cdp.batch, so the same steps run one by one from here.
    */
   async batch(s: Session, steps: BatchStep[], timeoutMs = 60_000): Promise<any[]> {
-    // Chrome doesn't deliver mouse and key events to a page that loaded while its tab was in the background:
-    // clicks vanish, keys vanish, and a wheel event hangs waiting for an answer. So any batch with real input
-    // first checks the tab is showing (free when it is), and brings it to the front when it isn't.
+    // Chrome doesn't always deliver mouse and key events to a page that isn't on screen (a background tab, a minimized
+    // or covered window): clicks vanish, keys vanish, and a wheel event hangs waiting for an answer. So any batch with
+    // real input first checks the tab is showing (free when it is). When it isn't, we do NOT bring it forward: that
+    // would pop the user's minimized Chrome back up in their face. The input goes in anyway, checked, below.
     if (!steps.some((st) => "method" in st && st.method.startsWith("Input.dispatch"))) return this.runBatch(s, steps, timeoutMs);
     const shift = (v: any): any =>
       Array.isArray(v) ? v.map(shift) : v && typeof v === "object" ? (Array.isArray(v.$ref) ? { $ref: [v.$ref[0] + 1, ...v.$ref.slice(1)] } : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shift(x)]))) : v;
@@ -686,31 +687,48 @@ export class Pilot {
     } catch (e: any) {
       if (e?.message !== HIDDEN) throw e;
     }
-    await this.ensureVisible(s);
-    try {
-      return (await this.runBatch(s, guarded, timeoutMs)).slice(1);
-    } catch (e: any) {
-      if (e?.message !== HIDDEN) throw e;
-    }
-    // Still hidden: the window is minimized or covered. Chrome usually still delivers input to a page that has been
+    // Hidden: a background tab, or the window is minimized or covered. Chrome usually still delivers input to a page that has been
     // on screen before; it's a page that *loaded* in the background that loses it. So go ahead, and watch the page to
     // be sure the input arrived instead of reporting a click that never happened. Wheel events hang there, though.
     // Wheel input hangs there, so scrolling goes straight to the page-JS version.
     const SYNTH_NOTE =
-      "(The browser window is minimized or covered and Chrome didn't pass real input through, so I did it in the page with JavaScript events instead. Most sites take that fine; snapshot to confirm it did what you wanted.)";
+      "(The tab isn't on screen (background tab, or Chrome minimized/covered) and Chrome didn't pass real input through, so I did it in the page with JavaScript events instead. Most sites take that fine; snapshot to confirm it did what you wanted.)";
     if (steps.some((st) => "method" in st && st.params?.type === "mouseWheel")) {
       const r = await this.runSynthetic(s, steps);
       s.inputNote = SYNTH_NOTE;
       return r;
     }
+    // Watch for the events each kind of input must produce. Chrome can pass a hidden page the mouse *move* and drop
+    // the press, so a move alone proves nothing about a click.
+    const need: string[][] = [];
+    for (const st of steps) {
+      if (!("method" in st)) continue;
+      const t = st.params?.type;
+      if (st.method === "Input.dispatchMouseEvent" && t === "mousePressed") need.push(["pointerdown", "mousedown"]);
+      else if (st.method === "Input.dispatchMouseEvent" && t === "mouseReleased") need.push(["pointerup", "mouseup"]);
+      else if (st.method === "Input.dispatchKeyEvent" && t !== "keyUp" && t !== "char") need.push(["keydown"]);
+      else if (st.method === "Input.insertText") need.push(["beforeinput", "input"]);
+    }
+    if (!need.length) need.push(["pointermove", "mousemove"]); // a hover
     const K = 'Symbol.for("tabpilot.inputSeen")';
+    const types = [...new Set(need.flat())];
     const watch = Pilot.js(
-      `(() => { const w = { n: 0, types: ['pointerdown', 'mousedown', 'mousemove', 'keydown', 'beforeinput', 'input'] }; w.fn = (e) => { if (e.isTrusted && !window[Symbol.for('tabpilot.synth')]) w.n++; }; for (const t of w.types) addEventListener(t, w.fn, true); window[${K}] = w; return 1; })()`,
+      `(() => { const w = { seen: {}, types: ${JSON.stringify(types)} }; w.fn = (e) => { if (e.isTrusted && !window[Symbol.for('tabpilot.synth')]) w.seen[e.type] = 1; }; for (const t of w.types) addEventListener(t, w.fn, true); window[${K}] = w; return 1; })()`,
     );
-    // -1: a different document by now (the input navigated the page), so it arrived.
-    const seen = Pilot.js(`(() => { const w = window[${K}]; if (!w) return -1; for (const t of w.types) removeEventListener(t, w.fn, true); delete window[${K}]; return w.n; })()`);
+    // null: a different document by now (the input navigated the page), so it arrived.
+    const seen = Pilot.js(`(() => { const w = window[${K}]; if (!w) return null; for (const t of w.types) removeEventListener(t, w.fn, true); delete window[${K}]; return w.seen; })()`);
     const res = await this.runBatch(s, [watch, ...steps.map(shift), seen], Math.min(timeoutMs, 30_000));
-    if (res[res.length - 1]?.result?.value !== 0) return res.slice(1, -1);
+    const got = res[res.length - 1]?.result?.value as Record<string, 1> | null | undefined;
+    const arrived = !got || need.every((alts) => alts.some((t) => got[t]));
+    // If the first thing (the press, the first key, the text) never arrived, nothing happened: a stray release does nothing.
+    const none = !!got && !need[0].some((t) => got[t]);
+    if (arrived) return res.slice(1, -1);
+    if (!none) {
+      // Some of it arrived and some didn't. Replaying could press or type twice, so stop and say so.
+      throw new Error(
+        "The tab isn't on screen (background tab, or Chrome minimized/covered) and Chrome delivered only part of that input to the page. Take a snapshot to see what happened before trying again.",
+      );
+    }
     // Nothing arrived, so nothing happened: safe to run the same steps again with the input done as page JS.
     const r = await this.runSynthetic(s, steps);
     s.inputNote = SYNTH_NOTE;

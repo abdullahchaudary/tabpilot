@@ -460,13 +460,13 @@ try {
   r = await call(b, "snapshot");
   check("session B has no tab until it picks one", r.isError && textOf(r).includes("No tab selected"), textOf(r));
   r = await call(b, "tab_open", { url: PAGE_URL + "?b" });
-  // B's new tab is in front now, so A's tab is in the background. A page that loads there gets no mouse or
-  // key events from Chrome (a wheel even hangs) until the tab is shown. tabpilot has to bring it forward.
+  // B's new tab is in front now, so A's tab is in the background. Chrome may drop real input to a page that loads
+  // there (a wheel even hangs). tabpilot must still land the click, without pulling the tab to the front.
   const aVis = textOf(await call(a, "evaluate", { expression: "document.visibilityState" }));
   await call(a, "navigate", { url: PAGE_URL + "?bg" });
   r = await call(a, "click", { selector: "#inc" });
   const bgCount = textOf(await call(a, "evaluate", { expression: "n.textContent + '|' + document.visibilityState" }));
-  check(`a click on a tab that loaded in the background lands (it was ${aVis})`, bgCount === "1|visible", `${textOf(r)} / ${bgCount}`);
+  check(`a click on a tab that loaded in the background lands, and the tab stays put (it was ${aVis})`, bgCount === "1|hidden", `${textOf(r)} / ${bgCount}`);
   const bgT0 = Date.now();
   r = await call(a, "scroll", { deltaY: 100 });
   check("and a scroll there doesn't hang", !r.isError && Date.now() - bgT0 < 5000, `${Date.now() - bgT0}ms ${textOf(r)}`);
