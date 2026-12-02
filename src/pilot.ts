@@ -261,6 +261,9 @@ const IDLE_DETACH_MS = 15 * 60_000;
 
 const HIDDEN = "tp:tab-hidden";
 
+/** After DOMContentLoaded, how long navigate waits for the load event before calling the page landed. */
+const DOM_READY_GRACE_MS = 3_000;
+
 export type BatchStep = { method: string; params?: Record<string, unknown> } | { sleep: number };
 
 /** Mirror of the extension's resolver: {$ref: [i, ...path]} -> that value from step i's result. */
@@ -873,6 +876,12 @@ export class Pilot {
     // we know what kind of navigation this is.
     let triggered = false;
     let sawSameDoc = false;
+    // Busy sites (X, LinkedIn) can keep the load event back for ages behind media and trackers. Once the DOM is
+    // ready, give it a few seconds for load, then call it landed: the page is usable and snapshot works.
+    let dclTimer: NodeJS.Timeout | undefined;
+    let committed = false;
+    let settled!: () => void;
+    const domReady = new Promise<"loaded">((res) => (settled = () => res("loaded")));
     const wait = this.bridge.waitFor<"loaded" | "same-document">(
       tabId,
       (m, p) => {
@@ -880,6 +889,9 @@ export class Pilot {
         if (m === "Page.frameNavigated" && p?.frame?.id === mainId && p.type === "BackForwardCacheRestore") return "loaded";
         // The site (or a redirect it did) couldn't load and Chrome swapped in its error page. That's the end of the road.
         if (m === "Page.frameNavigated" && p?.frame?.id === mainId && String(p.frame.url ?? "").startsWith("chrome-error://")) return "loaded";
+        // The new document committed, then its DOM is ready. (Only "load" lifecycle events come through, so use these.)
+        if (m === "Page.frameNavigated" && p?.frame?.id === mainId && p.frame.loaderId !== oldLoader && (!expected || p.frame.loaderId === expected)) committed = true;
+        if (m === "Page.domContentEventFired" && committed && !dclTimer) dclTimer = setTimeout(settled, DOM_READY_GRACE_MS);
         if (p?.frameId !== mainId) return undefined;
         if (m === "Page.lifecycleEvent" && p.name === "load" && p.loaderId !== oldLoader && (!expected || p.loaderId === expected)) return "loaded";
         if (m === "Page.navigatedWithinDocument" && !opts.crossDocument) {
@@ -923,10 +935,14 @@ export class Pilot {
         wait.cancel();
         return "same-document";
       }
-      return await wait.promise;
+      const r2 = await Promise.race([wait.promise, domReady]);
+      wait.cancel();
+      return r2;
     } catch (e) {
       wait.cancel();
       throw e;
+    } finally {
+      clearTimeout(dclTimer);
     }
   }
 

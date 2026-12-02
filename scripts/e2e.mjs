@@ -133,7 +133,27 @@ const DROPINPUT_PAGE = `<!doctype html><html><head><title>Hidden</title></head><
     addEventListener(ty, (e) => { if (e.isTrusted && !window[Symbol.for('tabpilot.synth')]) { e.stopImmediatePropagation(); e.preventDefault(); } }, true);
 </script></body></html>`;
 
+// Editors that don't take typed text the normal way. #pasteonly cancels every edit except a paste (like an editor
+// that ignores insertText); #dead takes nothing at all. The image never finishes, so the load event never comes.
+const EDITORS_PAGE = `<!doctype html><html><head><title>Editors</title></head><body>
+<div id=pasteonly contenteditable style="min-height:40px;border:1px solid"></div>
+<div id=dead contenteditable style="min-height:40px;border:1px solid"></div>
+<div id=plain contenteditable style="min-height:40px;border:1px solid"></div>
+<img src="/never.png">
+<script>
+  // Like Draft.js: the editor's own model is the truth, and any DOM change it didn't make gets put back.
+  const model = new Map([[pasteonly, ''], [dead, '']]);
+  for (const el of [pasteonly, dead]) {
+    el.addEventListener('beforeinput', (e) => e.preventDefault());
+    el.addEventListener('input', () => (el.textContent = model.get(el)));
+  }
+  dead.addEventListener('paste', (e) => e.preventDefault());
+  pasteonly.addEventListener('paste', (e) => { e.preventDefault(); model.set(pasteonly, model.get(pasteonly) + e.clipboardData.getData('text/plain')); pasteonly.textContent = model.get(pasteonly); });
+</script></body></html>`;
+
 const pageServer = createServer((req, res) => {
+  if (req.url === "/editors") return res.writeHead(200, { "content-type": "text/html" }).end(EDITORS_PAGE);
+  if (req.url === "/never.png") return void setTimeout(() => res.end(), 25_000).unref();
   if (req.url === "/dropinput") return res.writeHead(200, { "content-type": "text/html" }).end(DROPINPUT_PAGE);
   if (req.url === "/extframe") return res.writeHead(200, { "content-type": "text/html" }).end(EXTFRAME_PAGE);
   if (req.url === "/upload") return res.writeHead(200, { "content-type": "text/html" }).end(UPLOAD_PAGE);
@@ -388,10 +408,26 @@ try {
   check("upload: a PDF and a 25MB video from here", up === "deck.pdf:1500009:1500009,clip.mp4:25000000:25000000" && types === "application/pdf,video/mp4", `${textOf(r)} / ${up} / ${types}`);
   await call(a, "navigate", { action: "reload" });
 
+  // type checks the text landed, falls back to inserting or pasting from inside the page, and errors when it can't
+  t1 = Date.now();
+  r = await call(a, "navigate", { url: PAGE_URL + "editors" });
+  check("navigate: a page whose load event never comes counts as landed once the DOM is ready", textOf(r).startsWith("Loaded") && Date.now() - t1 < 10_000, `${Date.now() - t1}ms ${textOf(r)}`);
+  r = await call(a, "type", { selector: "#plain", value: "line one\nline two" });
+  let n = textOf(await call(a, "evaluate", { expression: "plain.innerText.replace(/\\s+/g, ' ').trim()" }));
+  check("type: multi-line text into a contenteditable is seen as landed", !r.isError && /^Typed 17 chars\.$/.test(textOf(r)) && n === "line one line two", `${textOf(r)} / ${n}`);
+  r = await call(a, "type", { selector: "#pasteonly", value: "pasted in" });
+  n = textOf(await call(a, "evaluate", { expression: "pasteonly.innerText.trim()" }));
+  check("type: an editor that ignores typing gets the text pasted, and says so", !r.isError && /pasted/.test(textOf(r)) && n === "pasted in", `${textOf(r)} / ${n}`);
+  r = await call(a, "type", { selector: "#dead", value: "nope" });
+  check("type: an editor that takes nothing is an error, not 'Typed'", r.isError && /didn't go in/.test(textOf(r)), textOf(r));
+  await call(a, "evaluate", { expression: "document.activeElement.blur()" });
+  r = await call(a, "type", { value: "into the void" });
+  check("type: with nothing focused is an error", r.isError && /Nothing editable had focus/.test(textOf(r)), textOf(r) + " / " + textOf(await call(a, "evaluate", { expression: "document.activeElement.tagName + '#' + document.activeElement.id + ' ' + [...document.querySelectorAll('[contenteditable]')].map(e => e.id + '=' + e.innerText).join('|')" })));
+
   // a hidden window that drops real input: click, type and keys still work, done as page JS, and say so
   await call(a, "navigate", { url: PAGE_URL + "dropinput" });
   r = await call(a, "click", { selector: "#b" });
-  let n = textOf(await call(a, "evaluate", { expression: "window.clicks" }));
+  n = textOf(await call(a, "evaluate", { expression: "window.clicks" }));
   check("hidden window: a click that Chrome drops gets done in the page", !r.isError && n === "1" && /JavaScript events/.test(textOf(r)), `${textOf(r)} / clicks=${n}`);
   r = await call(a, "type", { selector: "#t", value: "hello hidden" });
   n = textOf(await call(a, "evaluate", { expression: "t.value" }));

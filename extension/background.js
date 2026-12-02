@@ -88,6 +88,8 @@ let connectQueue = Promise.resolve();
 let retryDelay = 1000;
 let retryTimer = null;
 let heartbeat = null;
+let lastHeard = 0; // last frame from the daemon
+let pongSeen = false; // this daemon answers pings (older ones did not)
 let paused = false;
 // Tabs WE attached to, and tabs the user took back. Kept in session storage so they survive the service worker
 // being put to sleep (Chrome keeps the debugger attached even when our worker restarts), but not a browser restart.
@@ -226,6 +228,7 @@ async function openSocket(force) {
       channel.send({ t: "auth", userAgent: navigator.userAgent, version: VERSION, instanceId });
       return;
     }
+    lastHeard = Date.now();
     channel.receive(ev.data);
   };
 
@@ -246,6 +249,21 @@ async function openSocket(force) {
   };
 
   socket.onerror = () => {}; // onclose handles it
+}
+
+// Give up on a socket that looks open but is dead, and reconnect right away. Its eventual onclose is ignored.
+async function abandon(why) {
+  const s = ws;
+  if (!s) return;
+  ws = null;
+  channel = null;
+  clearInterval(heartbeat);
+  try {
+    s.close(4005, why);
+  } catch {}
+  await releaseAll();
+  retryDelay = 1000;
+  connect();
 }
 
 async function disconnect() {
@@ -271,10 +289,17 @@ function onMessage(msg) {
     setStatus("connected", `daemon v${msg.daemonVersion ?? "?"}`);
     channel.send({ event: "paused", paused }); // the daemon forgets this across reconnects; remind it
     // Chrome keeps a service worker alive while its WebSocket is busy. A ping every 20s keeps it busy.
+    // The daemon answers each one. If the answers stop, the link is dead even though the socket still says
+    // OPEN (a stalled SSH tunnel never sends a close), so throw it away and dial again.
     clearInterval(heartbeat);
-    heartbeat = setInterval(() => channel?.send({ t: "ping" }), 20_000);
+    lastHeard = Date.now();
+    heartbeat = setInterval(() => {
+      if (pongSeen && Date.now() - lastHeard > 50_000) return abandon("daemon stopped answering");
+      channel?.send({ t: "ping" });
+    }, 20_000);
     return;
   }
+  if (msg.t === "pong") pongSeen = true;
   if (typeof msg.id === "number") handle(msg);
 }
 

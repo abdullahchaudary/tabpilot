@@ -83,6 +83,11 @@ function shortLocation(url?: string, line?: number): string | undefined {
  * Requests go out as {id, method, params}; replies come back as {id, result|error};
  * the extension also pushes {event, ...} messages (CDP events, tab closed, debugger detached).
  */
+const PING_EVERY_MS = 10_000;
+const DEAD_AFTER_MS = 45_000;
+const STUCK_AFTER_MS = 75_000; // the extension pings every 20s
+const RECONNECT_GRACE_MS = 15_000;
+
 export class Bridge extends EventEmitter {
   private channel: Channel | null = null;
   private socket: WebSocket | null = null;
@@ -143,7 +148,37 @@ export class Bridge extends EventEmitter {
 
     const handshakeTimer = setTimeout(() => stage !== "open" && fail(4000, "handshake timeout"), 10_000);
 
+    // Liveness. Browsers answer WebSocket pings on their own (even an old extension, even a busy service worker),
+    // and the extension pings us every 20s. If neither comes back for a while the link is dead even though TCP
+    // hasn't noticed (an SSH tunnel that stalled, a laptop that slept). Cut it so the extension reconnects.
+    // Pongs prove the network path; the extension's own pings prove its service worker is still running JS.
+    let lastHeard = Date.now();
+    let lastMessage = Date.now();
+    const heard = () => (lastHeard = Date.now());
+    ws.on("pong", heard);
+    const liveness = setInterval(() => {
+      const now = Date.now();
+      const why =
+        now - lastHeard > DEAD_AFTER_MS
+          ? `silent for ${Math.round((now - lastHeard) / 1000)}s`
+          : now - lastMessage > STUCK_AFTER_MS
+            ? `answering pings but its extension sent nothing for ${Math.round((now - lastMessage) / 1000)}s`
+            : null;
+      if (why) {
+        clearInterval(liveness);
+        log(`extension link from ${remote} ${why}; cutting it so the extension reconnects`);
+        if (this.socket === ws) this.drop("the connection to the browser went silent, so I cut it; the extension reconnects on its own");
+        ws.terminate();
+        return;
+      }
+      try {
+        ws.ping();
+      } catch {}
+    }, PING_EVERY_MS);
+
     ws.on("message", (data: any) => {
+      heard();
+      lastMessage = Date.now();
       // Nobody gets to push big frames before proving they know the pairing code.
       if (stage !== "open" && (data?.length ?? 0) > 16_384) return fail(4004, "frame too big before handshake");
       onFrame(data.toString()).catch((e) => fail(4000, `handshake error: ${e?.message ?? e}`));
@@ -188,9 +223,14 @@ export class Bridge extends EventEmitter {
       channel?.receive(text);
     };
 
-    ws.on("close", () => {
+    ws.on("close", (code: number, reason: Buffer) => {
       clearTimeout(handshakeTimer);
-      if (this.socket === ws) this.drop("extension disconnected");
+      clearInterval(liveness);
+      if (this.socket === ws) {
+        const up = this.browserInfo.connectedAt ? Math.round((Date.now() - this.browserInfo.connectedAt) / 60_000) : 0;
+        log(`extension disconnected (code ${code}${reason?.length ? `, ${reason.toString()}` : ""}) after ${up} min`);
+        this.drop("extension disconnected");
+      }
     });
     ws.on("error", () => {});
   }
@@ -217,7 +257,24 @@ export class Bridge extends EventEmitter {
     this.emit("connected");
   }
 
+  /** When the extension last dropped off (0 = never in this daemon's life). */
+  private lastDrop = 0;
+
+  /** Resolves when the extension is back, or after ms. */
+  private reconnected(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(t);
+        this.off("connected", done);
+        resolve();
+      };
+      const t = setTimeout(done, ms);
+      this.on("connected", done);
+    });
+  }
+
   private drop(reason: string) {
+    this.lastDrop = Date.now();
     this.socket = null;
     this.channel = null;
     this.paused = false;
@@ -239,7 +296,7 @@ export class Bridge extends EventEmitter {
       else p.resolve(msg.result);
       return;
     }
-    if (msg.t === "ping") return;
+    if (msg.t === "ping") return this.channel?.send({ t: "pong" });
     switch (msg.event) {
       case "cdp":
         this.record(msg.tabId, msg.method, msg.params);
@@ -335,7 +392,9 @@ export class Bridge extends EventEmitter {
   }
 
   /** Send a command to the extension and wait for the answer. */
-  call<T = any>(method: string, params: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<T> {
+  async call<T = any>(method: string, params: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<T> {
+    // Dropped a moment ago? The extension reconnects within seconds; wait for it rather than fail the tool call.
+    if (!this.channel && this.lastDrop && Date.now() - this.lastDrop < RECONNECT_GRACE_MS * 4) await this.reconnected(RECONNECT_GRACE_MS);
     const channel = this.channel;
     if (!channel) {
       return Promise.reject(

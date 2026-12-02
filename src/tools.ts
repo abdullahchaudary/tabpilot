@@ -472,15 +472,18 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
     async ({ ref, selector, text: byText, value, clear, submit }) => {
       const hasTarget = !!(ref || selector || byText);
       const replacing = clear ?? hasTarget;
-      const fieldText = `(() => { const el = document.activeElement; if (!el || el === document.body) return null; return 'value' in el ? String(el.value) : el.isContentEditable ? el.innerText : null; })()`;
+      // What the focused field holds right now, or null when nothing editable has focus (the text would go nowhere).
+      const FIELD = `(() => { let el = document.activeElement; try { while (el && el.tagName === 'IFRAME' && el.contentDocument) el = el.contentDocument.activeElement; } catch {} if (!el || el === document.body || el === document.documentElement) return null; if (el.isContentEditable) return { text: el.innerText }; if ('value' in el && /^(INPUT|TEXTAREA)$/.test(el.tagName)) return { text: String(el.value) }; return null; })()`;
       const NO_CARET = "tp:no-caret";
-      // Click in, select (or move the caret to the end), type, and read the field back: one round trip.
-      const steps = (): BatchStep[] => {
+      // Click in, select (or move the caret to the end), note what's there, type, and read it back: one round trip.
+      const steps = (caretByEnd: boolean): BatchStep[] => {
         const at = (k: "x" | "y") => ({ $ref: [0, "result", "value", k] });
         const out: BatchStep[] = hasTarget ? [pilot.locateStep(s, { ref, selector, text: byText }), ...Pilot.mouseSteps(at("x"), at("y"))] : [];
         if (replacing) {
           out.push(Pilot.js(`(() => { const el = document.activeElement; if (!el) return; if (typeof el.select === 'function') el.select(); else if (el.isContentEditable) document.execCommand('selectAll'); })()`));
           if (value === "") out.push(...keySteps("Backspace"));
+        } else if (caretByEnd) {
+          out.push(...keySteps("End"));
         } else if (hasTarget) {
           // Appending: the click put the caret wherever it landed. Move it to the end, or stop so we can press End.
           out.push(
@@ -489,36 +492,62 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
             ),
           );
         }
-        if (value) out.push({ method: "Input.insertText", params: { text: value } });
+        if (value) out.push(Pilot.js(FIELD), { method: "Input.insertText", params: { text: value } }, { sleep: 150 }, Pilot.js(FIELD));
         return out;
-      };
-      // Pages that are still booting (hydration) can wipe or steal the field right after we type.
-      // Check it stuck, and give it one more go if it didn't. Only when replacing: re-typing an append would double it.
-      const verify = !!value && hasTarget && replacing;
-      const check: BatchStep[] = verify ? [{ sleep: 150 }, Pilot.js(fieldText)] : [];
-      const landed = (res: any[]) => {
-        const t = res[res.length - 1]?.result?.value;
-        return t === null || t === undefined || String(t).includes(value);
       };
       let res: any[];
       try {
-        res = await pilot.batch(s, [...steps(), ...check]);
+        res = await pilot.batch(s, steps(false));
       } catch (e: any) {
         if (e?.message !== NO_CARET) throw e;
         // email/number inputs don't allow setSelectionRange; End does the same job there.
-        await pilot.batch(s, [...keySteps("End"), ...(value ? [{ method: "Input.insertText", params: { text: value } }] : [])]);
-        res = [];
+        res = await pilot.batch(s, steps(true));
       }
-      let note = "";
-      if (verify && !landed(res)) {
-        await new Promise((r) => setTimeout(r, 500));
-        res = await pilot.batch(s, [...steps(), ...check]);
-        note = landed(res)
-          ? " (the page cleared the field the first time, so I typed it again)"
-          : ". Heads up: the field doesn't show the text. The page may have reset it; take a snapshot and check";
+      const done = async (note = "") => {
+        if (submit) await pilot.press(s, "Enter");
+        return text(`Typed ${value.length} chars${submit ? " and hit Enter" : ""}${note}.`);
+      };
+      if (!value) return done();
+
+      // Did it land? Compare loosely: rich editors (Draft.js, Lexical, ProseMirror) turn newlines into blocks.
+      const norm = (x: string) => x.replace(/\s+/g, " ").trim();
+      const want = norm(value);
+      const field = (r: any) => r?.result?.value as { text: string } | null | undefined;
+      const before = field(res[res.length - 4]);
+      let after = field(res[res.length - 1]);
+      const landed = (a: typeof after) => !!a && norm(a.text).includes(want) && (replacing || !before || a.text !== before.text);
+      const untouched = (a: typeof after) => !!a && !!before && a.text === before.text;
+      if (landed(after)) return done();
+      if (!after || !before) {
+        throw new Error(
+          `Nothing editable had focus when I typed, so the ${value.length} chars went nowhere. ${hasTarget ? "The click didn't land in a text field; target the field itself (snapshot for its ref)" : "Pass a target (ref, selector or text) so I click into the field first"}.`,
+        );
       }
-      if (submit) await pilot.press(s, "Enter");
-      return text(`Typed ${value.length} chars${submit ? " and hit Enter" : ""}${note}.`);
+
+      // Real typing didn't take (some editors ignore it, or the page was still booting and wiped it).
+      // If the field is exactly as it was, nothing went in, so it's safe to try again from inside the page:
+      // first a paste, which rich editors (Draft.js, Lexical, ProseMirror) take through their own model, then the
+      // browser's insertText command, which plain inputs and simpler editors take.
+      const reselect = replacing
+        ? `const el0 = document.activeElement; if (el0) { if (typeof el0.select === 'function') el0.select(); else if (el0.isContentEditable) document.execCommand('selectAll'); }`
+        : "";
+      const INSERT = {
+        exec: `(() => { ${reselect} document.execCommand('insertText', false, ${JSON.stringify(value)}); })()`,
+        paste: `(() => { ${reselect} const el = document.activeElement; const dt = new DataTransfer(); dt.setData('text/plain', ${JSON.stringify(value)}); el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); })()`,
+      };
+      for (const how of ["paste", "exec"] as const) {
+        if (!untouched(after)) break;
+        await new Promise((r) => setTimeout(r, how === "paste" ? 300 : 150));
+        const r2 = await pilot.batch(s, [Pilot.js(INSERT[how]), { sleep: 250 }, Pilot.js(FIELD)]);
+        after = field(r2[r2.length - 1]);
+        if (landed(after)) return done(how === "exec" ? " (real keystrokes didn't take in this editor, so I inserted it from inside the page)" : " (this editor ignored typing, so I pasted it in)");
+      }
+      const shown = after ? JSON.stringify(after.text.length > 300 ? after.text.slice(0, 300) + "…" : after.text) : "nothing (focus moved away)";
+      throw new Error(
+        untouched(after)
+          ? `The text didn't go in: I typed ${value.length} chars, then tried inserting and pasting from inside the page, and the field is still ${shown}. The editor may need a click first, or it's not the focused field; snapshot and check.`
+          : `The field doesn't hold what I typed. It now has ${shown}. Something may have gone in partly or been changed by the page, so I didn't retype (that could double it). Snapshot and check before trying again.`,
+      );
     },
   );
 

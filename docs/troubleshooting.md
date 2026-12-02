@@ -51,6 +51,8 @@ one daemon flies one browser at a time. a second browser (or a second profile) p
 
 the daemon's fine, but no extension is paired right now. open the popup and hit Connect. if it was connected before, Chrome might've put the service worker to sleep and the alarm will reconnect it within ~30s. or just click the icon, which wakes it up.
 
+a connection can also die without either end noticing (an SSH tunnel that stalls, a laptop that sleeps): the socket still says open, but nothing gets through. the daemon pings the browser every 10s and cuts a link that's been silent for 45s, or whose extension hasn't sent anything for 75s, so the extension dials back in. extensions from 0.3.6 on also cut their end when the daemon stops answering. a tool call made in the seconds after a drop waits up to 15s for the reconnect instead of failing. every disconnect is in `~/.tabpilot/daemon.log` with its reason. if it stays disconnected, the path between browser and daemon is down (check the tunnel).
+
 ## the AI says "The user paused tabpilot"
 
 that's you! someone hit **Pause** in the popup (or `Alt+Shift+P`). the badge shows `II` in orange. open the popup and hit **Resume AI**.

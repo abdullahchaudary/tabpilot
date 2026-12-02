@@ -59,7 +59,7 @@ closes `tabId`, or the current tab.
 | `action` | `back`, `forward`, `reload`, `hard-reload` (skips cache) |
 | `timeoutMs` | how long to wait for load, default 20s |
 
-waits for *that* navigation's `load` event, tracked by CDP's loader ID, so a slow earlier navigation can't fool it. same-page moves (hash links, SPA route changes, back/forward inside an SPA) come back right away as "Moved (same page, no reload)". if a load times out, it tells you where the page got to instead of failing.
+waits for *that* navigation's `load` event, tracked by CDP's loader ID, so a slow earlier navigation can't fool it. busy sites (X, LinkedIn) can hold `load` back for ages behind media and trackers, so once the new page's DOM is ready it gives `load` 3 more seconds and then calls it landed. same-page moves (hash links, SPA route changes, back/forward inside an SPA) come back right away as "Moved (same page, no reload)". if a load times out, it tells you where the page got to instead of failing.
 
 a few things it handles so Claude doesn't get confused:
 
@@ -143,6 +143,8 @@ moves the mouse over the target. for menus, tooltips and hover styles.
 | `submit` | hit Enter after |
 
 uses `Input.insertText`, which fires the real `input` events, so React/Vue/Svelte controlled inputs update properly.
+
+then it reads the field back. "Typed N chars" means the text is in the field (compared loosely, since rich editors turn newlines into blocks). if nothing went in, it tries a paste from inside the page (what Draft.js, Lexical and ProseMirror editors take most reliably), then the browser's own insert command, and says which one worked. if the field still doesn't have it, or nothing editable had focus, or the field changed into something else, you get an error instead. it never retypes over text that partly went in.
 
 ### `press`
 | param | |
