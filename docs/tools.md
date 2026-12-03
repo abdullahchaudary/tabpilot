@@ -144,6 +144,8 @@ moves the mouse over the target. for menus, tooltips and hover styles.
 
 uses `Input.insertText`, which fires the real `input` events, so React/Vue/Svelte controlled inputs update properly.
 
+if the click didn't move focus into the field (a hidden tab can take a click without focusing), it focuses the field itself. multi-line text going into a rich editor (anything `contenteditable`, like X's composer) is pasted in rather than typed, because those editors drop or double typed line breaks. blank lines survive.
+
 then it reads the field back. "Typed N chars" means the text is in the field (compared loosely, since rich editors turn newlines into blocks). if nothing went in, it tries a paste from inside the page (what Draft.js, Lexical and ProseMirror editors take most reliably), then the browser's own insert command, and says which one worked. if the field still doesn't have it, or nothing editable had focus, or the field changed into something else, you get an error instead. it never retypes over text that partly went in.
 
 ### `press`

@@ -139,6 +139,8 @@ const EDITORS_PAGE = `<!doctype html><html><head><title>Editors</title></head><b
 <div id=pasteonly contenteditable style="min-height:40px;border:1px solid"></div>
 <div id=dead contenteditable style="min-height:40px;border:1px solid"></div>
 <div id=plain contenteditable style="min-height:40px;border:1px solid"></div>
+<div id=nofocus contenteditable onmousedown="event.preventDefault()" style="min-height:40px;border:1px solid"></div>
+<div id=garble contenteditable style="min-height:40px;border:1px solid;white-space:pre-wrap"></div>
 <img src="/never.png">
 <script>
   // Like Draft.js: the editor's own model is the truth, and any DOM change it didn't make gets put back.
@@ -148,6 +150,10 @@ const EDITORS_PAGE = `<!doctype html><html><head><title>Editors</title></head><b
     el.addEventListener('input', () => (el.textContent = model.get(el)));
   }
   dead.addEventListener('paste', (e) => e.preventDefault());
+  // Like X's composer: typed text goes into its model but line breaks get lost; a paste keeps them.
+  let gm = '';
+  garble.addEventListener('beforeinput', (e) => { e.preventDefault(); if (e.data) { gm += e.data.replace(/\\n/g, ''); garble.textContent = gm; } });
+  garble.addEventListener('paste', (e) => { e.preventDefault(); gm += e.clipboardData.getData('text/plain'); garble.textContent = gm; });
   pasteonly.addEventListener('paste', (e) => { e.preventDefault(); model.set(pasteonly, model.get(pasteonly) + e.clipboardData.getData('text/plain')); pasteonly.textContent = model.get(pasteonly); });
 </script></body></html>`;
 
@@ -415,6 +421,12 @@ try {
   r = await call(a, "type", { selector: "#plain", value: "line one\nline two" });
   let n = textOf(await call(a, "evaluate", { expression: "plain.innerText.replace(/\\s+/g, ' ').trim()" }));
   check("type: multi-line text into a contenteditable is seen as landed", !r.isError && /^Typed 17 chars\.$/.test(textOf(r)) && n === "line one line two", `${textOf(r)} / ${n}`);
+  r = await call(a, "type", { selector: "#nofocus", value: "focus me" });
+  n = textOf(await call(a, "evaluate", { expression: "nofocus.innerText.trim()" }));
+  check("type: a click that doesn't move focus (like a hidden tab on X) still gets the text in", !r.isError && n === "focus me", `${textOf(r)} / ${n}`);
+  r = await call(a, "type", { selector: "#garble", value: "line one\n\nline two" });
+  n = textOf(await call(a, "evaluate", { expression: "JSON.stringify(garble.innerText)" }));
+  check("type: multi-line text into a rich editor that garbles typed line breaks gets pasted, blank line and all", !r.isError && /^Typed 18 chars\.$/.test(textOf(r)) && n === JSON.stringify("line one\n\nline two"), `${textOf(r)} / ${n}`);
   r = await call(a, "type", { selector: "#pasteonly", value: "pasted in" });
   n = textOf(await call(a, "evaluate", { expression: "pasteonly.innerText.trim()" }));
   check("type: an editor that ignores typing gets the text pasted, and says so", !r.isError && /pasted/.test(textOf(r)) && n === "pasted in", `${textOf(r)} / ${n}`);
@@ -621,7 +633,7 @@ try {
 
   // 10. mayday
   await popupEval(`document.getElementById('mayday').click()`);
-  await sleep(800);
+  await until(async () => (textOf(await call(a, "status")).includes("No browser connected") ? true : undefined)).catch(() => {});
   r = await call(a, "status");
   check("MAYDAY disconnects the browser", textOf(r).includes("No browser connected"), textOf(r));
 

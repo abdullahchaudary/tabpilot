@@ -473,12 +473,17 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
       const hasTarget = !!(ref || selector || byText);
       const replacing = clear ?? hasTarget;
       // What the focused field holds right now, or null when nothing editable has focus (the text would go nowhere).
-      const FIELD = `(() => { let el = document.activeElement; try { while (el && el.tagName === 'IFRAME' && el.contentDocument) el = el.contentDocument.activeElement; } catch {} if (!el || el === document.body || el === document.documentElement) return null; if (el.isContentEditable) return { text: el.innerText }; if ('value' in el && /^(INPUT|TEXTAREA)$/.test(el.tagName)) return { text: String(el.value) }; return null; })()`;
+      const FIELD = `(() => { let el = document.activeElement; try { while (el && el.tagName === 'IFRAME' && el.contentDocument) el = el.contentDocument.activeElement; } catch {} if (!el || el === document.body || el === document.documentElement) return null; if (el.isContentEditable) return { text: el.innerText, rich: true }; if ('value' in el && /^(INPUT|TEXTAREA)$/.test(el.tagName)) return { text: String(el.value) }; return null; })()`;
       const NO_CARET = "tp:no-caret";
       // Click in, select (or move the caret to the end), note what's there, type, and read it back: one round trip.
+      // Multi-line text stops after noting what's there: rich editors (Draft.js on X, say) garble typed line breaks
+      // (they drop some and double others), so for those it pastes instead, and that's decided once we see the field.
+      const multiline = value.includes("\n");
       const steps = (caretByEnd: boolean): BatchStep[] => {
         const at = (k: "x" | "y") => ({ $ref: [0, "result", "value", k] });
-        const out: BatchStep[] = hasTarget ? [pilot.locateStep(s, { ref, selector, text: byText }), ...Pilot.mouseSteps(at("x"), at("y"))] : [];
+        const out: BatchStep[] = hasTarget
+          ? [pilot.locateStep(s, { ref, selector, text: byText }), ...Pilot.mouseSteps(at("x"), at("y")), pilot.focusStep(s, { ref, selector, text: byText })]
+          : [];
         if (replacing) {
           out.push(Pilot.js(`(() => { const el = document.activeElement; if (!el) return; if (typeof el.select === 'function') el.select(); else if (el.isContentEditable) document.execCommand('selectAll'); })()`));
           if (value === "") out.push(...keySteps("Backspace"));
@@ -492,7 +497,8 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
             ),
           );
         }
-        if (value) out.push(Pilot.js(FIELD), { method: "Input.insertText", params: { text: value } }, { sleep: 150 }, Pilot.js(FIELD));
+        if (value) out.push(Pilot.js(FIELD));
+        if (value && !multiline) out.push({ method: "Input.insertText", params: { text: value } }, { sleep: 150 }, Pilot.js(FIELD));
         return out;
       };
       let res: any[];
@@ -512,12 +518,12 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
       // Did it land? Compare loosely: rich editors (Draft.js, Lexical, ProseMirror) turn newlines into blocks.
       const norm = (x: string) => x.replace(/\s+/g, " ").trim();
       const want = norm(value);
-      const field = (r: any) => r?.result?.value as { text: string } | null | undefined;
-      const before = field(res[res.length - 4]);
+      const field = (r: any) => r?.result?.value as { text: string; rich?: boolean } | null | undefined;
+      const before = field(res[res.length - (multiline ? 1 : 4)]);
       let after = field(res[res.length - 1]);
       const landed = (a: typeof after) => !!a && norm(a.text).includes(want) && (replacing || !before || a.text !== before.text);
       const untouched = (a: typeof after) => !!a && !!before && a.text === before.text;
-      if (landed(after)) return done();
+      if (!multiline && landed(after)) return done();
       if (!after || !before) {
         throw new Error(
           `Nothing editable had focus when I typed, so the ${value.length} chars went nowhere. ${hasTarget ? "The click didn't land in a text field; target the field itself (snapshot for its ref)" : "Pass a target (ref, selector or text) so I click into the field first"}.`,
@@ -535,17 +541,26 @@ export function createMcpServer(pilot: Pilot, s: Session): McpServer {
         exec: `(() => { ${reselect} document.execCommand('insertText', false, ${JSON.stringify(value)}); })()`,
         paste: `(() => { ${reselect} const el = document.activeElement; const dt = new DataTransfer(); dt.setData('text/plain', ${JSON.stringify(value)}); el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); })()`,
       };
-      for (const how of ["paste", "exec"] as const) {
+      // What's left to try, in order. Single-line text was already typed for real above.
+      const plan: ("paste" | "type" | "exec")[] = !multiline ? ["paste", "exec"] : before.rich ? ["paste", "type", "exec"] : ["type", "paste", "exec"];
+      for (const [i, how] of plan.entries()) {
         if (!untouched(after)) break;
-        await new Promise((r) => setTimeout(r, how === "paste" ? 300 : 150));
-        const r2 = await pilot.batch(s, [Pilot.js(INSERT[how]), { sleep: 250 }, Pilot.js(FIELD)]);
+        if (i > 0 || !multiline) await new Promise((r) => setTimeout(r, how === "paste" ? 300 : 150));
+        const r2 = await pilot.batch(
+          s,
+          how === "type"
+            ? [...(replacing ? [Pilot.js(`(() => { ${reselect} })()`)] : []), { method: "Input.insertText", params: { text: value } }, { sleep: 150 }, Pilot.js(FIELD)]
+            : [Pilot.js(INSERT[how]), { sleep: 250 }, Pilot.js(FIELD)],
+        );
         after = field(r2[r2.length - 1]);
-        if (landed(after)) return done(how === "exec" ? " (real keystrokes didn't take in this editor, so I inserted it from inside the page)" : " (this editor ignored typing, so I pasted it in)");
+        if (!landed(after)) continue;
+        if (how === "type" || (how === "paste" && i === 0 && multiline)) return done();
+        return done(how === "exec" ? " (real keystrokes didn't take in this editor, so I inserted it from inside the page)" : " (this editor ignored typing, so I pasted it in)");
       }
       const shown = after ? JSON.stringify(after.text.length > 300 ? after.text.slice(0, 300) + "…" : after.text) : "nothing (focus moved away)";
       throw new Error(
         untouched(after)
-          ? `The text didn't go in: I typed ${value.length} chars, then tried inserting and pasting from inside the page, and the field is still ${shown}. The editor may need a click first, or it's not the focused field; snapshot and check.`
+          ? `The text didn't go in: I tried typing ${value.length} chars, pasting, and inserting from inside the page, and the field is still ${shown}. The editor may need a click first, or it's not the focused field; snapshot and check.`
           : `The field doesn't hold what I typed. It now has ${shown}. Something may have gone in partly or been changed by the page, so I didn't retype (that could double it). Snapshot and check before trying again.`,
       );
     },

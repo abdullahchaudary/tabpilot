@@ -818,6 +818,17 @@ export class Pilot {
     return { method: "Runtime.evaluate", params: { expression, returnByValue: true, awaitPromise: true, userGesture: true } };
   }
 
+  /**
+   * After a click into a field: make sure the field really has focus. A hidden tab can take the click (the page sees
+   * mousedown and click) without Chrome moving focus, and then typed text goes nowhere. Returns true, "focused"
+   * (it had to), or false (no editable field there).
+   */
+  focusStep(s: Session, t: Target): BatchStep {
+    return Pilot.js(
+      `(() => { const r = (${LOCATE_FN.toString()})(${JSON.stringify({ ...t, attr: s.refAttr })}); if (!r || r.error) return false; const hit = document.elementFromPoint(r.x, r.y); if (!hit) return false; const sel = 'input,textarea,[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"]'; const ed = hit.closest(sel) || hit.querySelector(sel); if (!ed) return false; const a = document.activeElement; if (a === ed || ed.contains(a)) return true; ed.focus(); if (ed.isContentEditable) { const rg = document.createRange(); rg.selectNodeContents(ed); rg.collapse(false); const g = getSelection(); g.removeAllRanges(); g.addRange(rg); } return 'focused'; })()`,
+    );
+  }
+
   /** Steps that find an element (and scroll it into view). Its box ends up at [i, "result", "value"]; misses stop the batch. */
   locateStep(s: Session, t: Target): BatchStep {
     if (!t.ref && !t.selector && !t.text) throw new Error("Tell me what to target: ref (from snapshot), selector, or text.");
